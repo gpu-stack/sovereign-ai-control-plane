@@ -5,3 +5,4 @@ __pycache__/
 .pytest_cache/
 data/
 *.bundle
+gateway/.issued_keys.json
