@@ -2,14 +2,18 @@
 
 import json
 import os
+import random
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import httpx
+from openai import APIConnectionError, BadRequestError, RateLimitError
+from pydantic import ValidationError
 import pytest
 from dotenv import load_dotenv
 
+from agents.redis_store import TTLMemoryRedis
 from agents.triage_agent import (
     DEFAULT_GATEWAY_URL,
     KEYS_FILE,
@@ -18,6 +22,10 @@ from agents.triage_agent import (
     TRIAGE_MODEL,
     build_gateway_client,
     build_triage_graph,
+    call_with_backoff_jitter,
+    check_pod_health,
+    fetch_service_logs,
+    query_prometheus_metrics,
     validate_gateway_url,
 )
 
@@ -42,11 +50,32 @@ class _FakeOpenAIClient:
         self.chat = SimpleNamespace(completions=_FakeCompletions(handler))
 
 
+def _happy_path_handler(kwargs: Dict[str, Any]) -> str:
+    if kwargs["model"] == TRIAGE_MODEL:
+        return json.dumps(
+            {
+                "severity": "P1",
+                "service": "payment-worker",
+                "planned_probes": [
+                    "check_pod_health",
+                    "fetch_service_logs",
+                    "query_prometheus_metrics",
+                ],
+                "needs_more_probes": False,
+            }
+        )
+    return json.dumps(
+        {
+            "rca_summary": "OOMKilled pods combined with PgBouncer saturation after recent deploy.",
+            "proposed_action": "restart_deployment",
+        }
+    )
+
+
 def test_agent_step_cap_enforced_offline():
     """Runaway tool-calling loop must halt cleanly at step_count == 5 with loop_capped=True."""
 
     def runaway_handler(kwargs: Dict[str, Any]) -> str:
-        # Always claim more probes are needed to simulate a confused/looping model
         return json.dumps(
             {
                 "severity": "P1",
@@ -113,7 +142,6 @@ def test_agent_hitl_interrupt_and_rejection_offline():
     assert snapshot.values["proposed_action"] == "rollback_release"
     assert snapshot.values["models_called"] == [TRIAGE_MODEL, RCA_MODEL]
 
-    # Operator rejects remediation -> must abort safely
     graph.update_state(config, {"approved": False})
     final = graph.invoke(None, config=config)
 
@@ -122,12 +150,242 @@ def test_agent_hitl_interrupt_and_rejection_offline():
     assert graph.get_state(config).next == ()
 
 
+def test_agent_idempotency_duplicate_event_suppressed_offline():
+    """Duplicate alert within TTL window must not execute a second remediation."""
+    now = [1000.0]
+    redis_mem = TTLMemoryRedis(clock=lambda: now[0])
+    fake_client = _FakeOpenAIClient(_happy_path_handler)
+    graph = build_triage_graph(
+        client=fake_client,
+        redis_client=redis_mem,
+        idempotency_ttl_seconds=300,
+    )
+
+    base_input = {
+        "incident_alert": "P1: payment-worker OOMKilled in prod-core",
+        "alert_source": "alertmanager",
+        "time_window": 42,
+    }
+
+    # First delivery -> executes remediation
+    cfg_1 = {"configurable": {"thread_id": "idemp-run-1"}}
+    graph.invoke(base_input, config=cfg_1)
+    graph.update_state(cfg_1, {"approved": True})
+    res_1 = graph.invoke(None, config=cfg_1)
+    assert res_1["remediation_executed"] is True
+    assert res_1["duplicate_suppressed"] is False
+    assert res_1["idempotency_key"].startswith("a4:idemp:alertmanager:")
+
+    # Duplicate delivery in same window -> suppressed via Redis SET NX
+    cfg_2 = {"configurable": {"thread_id": "idemp-run-2"}}
+    graph.invoke(base_input, config=cfg_2)
+    graph.update_state(cfg_2, {"approved": True})
+    res_2 = graph.invoke(None, config=cfg_2)
+    assert res_2["remediation_executed"] is False
+    assert res_2["duplicate_suppressed"] is True
+    assert "SKIPPED_DUPLICATE" in res_2["remediation_status"]
+
+    # After TTL expires -> new execution allowed
+    now[0] += 301.0
+    cfg_3 = {"configurable": {"thread_id": "idemp-run-3"}}
+    graph.invoke(base_input, config=cfg_3)
+    graph.update_state(cfg_3, {"approved": True})
+    res_3 = graph.invoke(None, config=cfg_3)
+    assert res_3["remediation_executed"] is True
+
+
+def test_agent_backoff_jitter_seedable_offline():
+    """Gateway retries must use exponential backoff + seedable jitter on transient errors only."""
+    req = httpx.Request("POST", "http://localhost:4000/v1/chat/completions")
+    resp_429 = httpx.Response(429, request=req)
+    resp_400 = httpx.Response(400, request=req)
+
+    def run_seeded(seed: int) -> List[float]:
+        attempts = [0]
+        delays: List[float] = []
+
+        def flaky():
+            attempts[0] += 1
+            if attempts[0] < 3:
+                raise RateLimitError("rate limited", response=resp_429, body=None)
+            return "ok"
+
+        out = call_with_backoff_jitter(
+            flaky,
+            max_attempts=3,
+            base_delay=0.2,
+            max_delay=2.0,
+            rng=random.Random(seed),
+            sleep_fn=delays.append,
+        )
+        assert out == "ok"
+        return delays
+
+    d1 = run_seeded(12345)
+    d2 = run_seeded(12345)
+    assert d1 == d2
+    assert len(d1) == 2
+    assert 0.10 <= d1[0] <= 0.20
+    assert 0.20 <= d1[1] <= 0.40
+
+    # Non-transient guardrail block (400) must fail fast with zero retries
+    non_transient_delays: List[float] = []
+    with pytest.raises(BadRequestError):
+        call_with_backoff_jitter(
+            lambda: (_ for _ in ()).throw(
+                BadRequestError("[SovereignGuardrail] blocked", response=resp_400, body=None)
+            ),
+            max_attempts=3,
+            sleep_fn=non_transient_delays.append,
+        )
+    assert non_transient_delays == []
+
+    # End-to-end inside graph node when gateway transiently drops connection
+    calls = [0]
+
+    def flaky_graph_handler(kwargs: Dict[str, Any]) -> str:
+        calls[0] += 1
+        if kwargs["model"] == TRIAGE_MODEL and calls[0] == 1:
+            raise APIConnectionError(request=req)
+        return _happy_path_handler(kwargs)
+
+    graph_delays: List[float] = []
+    graph = build_triage_graph(
+        client=_FakeOpenAIClient(flaky_graph_handler),
+        max_retries=3,
+        base_retry_delay=0.2,
+        rng=random.Random(99),
+        sleep_fn=graph_delays.append,
+    )
+    paused = graph.invoke(
+        {"incident_alert": "P1: payment-worker timeout"},
+        config={"configurable": {"thread_id": "retry-graph-1"}},
+    )
+    assert len(graph_delays) == 1
+    assert paused["severity"] == "P1"
+
+
+def test_agent_per_tool_auth_denial_traced_offline():
+    """Denied probe and mutation calls must return structured error and emit Langfuse denial trace."""
+    captured_traces: List[Dict[str, Any]] = []
+    fake_client = _FakeOpenAIClient(_happy_path_handler)
+    graph = build_triage_graph(client=fake_client, trace_sink=captured_traces.append)
+    cfg = {"configurable": {"thread_id": "policy-deny-1"}}
+
+    paused = graph.invoke(
+        {
+            "incident_alert": "P1: payment-worker alert in sandbox",
+            "team": "team-sandbox-tight",
+            "namespace": "sandbox",
+        },
+        config=cfg,
+    )
+
+    probes = paused["probe_results"]
+    assert "pods" in probes["check_pod_health"]
+    assert probes["fetch_service_logs"]["error"] == "TOOL_ACCESS_DENIED"
+    assert probes["query_prometheus_metrics"]["error"] == "TOOL_ACCESS_DENIED"
+
+    graph.update_state(cfg, {"approved": True})
+    final = graph.invoke(None, config=cfg)
+
+    assert final["remediation_executed"] is False
+    assert "TOOL_ACCESS_DENIED" in final["remediation_status"]
+    assert len(final["policy_denials"]) == 3
+    assert len(captured_traces) == 3
+    assert all("tool-policy-denied" in t["tags"] for t in captured_traces)
+    assert all(t["user"] == "team-sandbox-tight" for t in captured_traces)
+
+
+def test_agent_tool_argument_validation_offline():
+    """Strict schemas must reject shell/SQL injection and non-allowlisted services/namespaces."""
+    with pytest.raises(ValidationError):
+        check_pod_health("payment-worker; rm -rf /")
+    with pytest.raises(ValidationError):
+        fetch_service_logs("unknown-service")
+    with pytest.raises(ValidationError):
+        query_prometheus_metrics("payment-worker", namespace="kube-system")
+
+    captured_traces: List[Dict[str, Any]] = []
+
+    def injected_service_handler(kwargs: Dict[str, Any]) -> str:
+        if kwargs["model"] == TRIAGE_MODEL:
+            return json.dumps(
+                {
+                    "severity": "P1",
+                    "service": "payment-worker; DROP TABLE users;--",
+                    "planned_probes": ["check_pod_health"],
+                    "needs_more_probes": False,
+                }
+            )
+        return json.dumps({"rca_summary": "Bad input", "proposed_action": "restart_deployment"})
+
+    graph = build_triage_graph(
+        client=_FakeOpenAIClient(injected_service_handler),
+        trace_sink=captured_traces.append,
+    )
+    cfg = {"configurable": {"thread_id": "arg-validation-1"}}
+    paused = graph.invoke(
+        {"incident_alert": "Alert on injected service"},
+        config=cfg,
+    )
+    assert paused["probe_results"]["check_pod_health"]["error"] == "INVALID_TOOL_ARGUMENTS"
+
+    graph.update_state(cfg, {"approved": True})
+    final = graph.invoke(None, config=cfg)
+    assert final["remediation_executed"] is False
+    assert "INVALID_TOOL_ARGUMENTS" in final["remediation_status"]
+    assert len(captured_traces) == 2
+
+
+def test_agent_durable_redis_state_and_ttl_offline():
+    """PlainRedisSaver must resume across graph rebuilds and expire checkpoints after TTL."""
+    now = [5000.0]
+    redis_mem = TTLMemoryRedis(clock=lambda: now[0])
+    fake_client = _FakeOpenAIClient(_happy_path_handler)
+
+    # 1. Pause on graph instance 1
+    graph_1 = build_triage_graph(
+        client=fake_client,
+        redis_client=redis_mem,
+        checkpoint_ttl_seconds=120,
+    )
+    cfg_1 = {"configurable": {"thread_id": "durable-thread-1"}}
+    graph_1.invoke(
+        {"incident_alert": "P1: payment-worker OOMKilled in prod-core"},
+        config=cfg_1,
+    )
+
+    # 2. Rebuild brand-new graph instance sharing only Redis (simulates process restart)
+    graph_2 = build_triage_graph(
+        client=fake_client,
+        redis_client=redis_mem,
+        checkpoint_ttl_seconds=120,
+    )
+    snapshot = graph_2.get_state(cfg_1)
+    assert snapshot.next == ("execute_remediation",)
+    assert snapshot.values["proposed_action"] == "restart_deployment"
+
+    graph_2.update_state(cfg_1, {"approved": True})
+    resumed = graph_2.invoke(None, config=cfg_1)
+    assert resumed["remediation_executed"] is True
+
+    # 3. Verify TTL expiration evicts paused checkpoint state cleanly
+    cfg_2 = {"configurable": {"thread_id": "durable-thread-2"}}
+    graph_2.invoke(
+        {"incident_alert": "P1: payment-worker OOMKilled in prod-core"},
+        config=cfg_2,
+    )
+    assert graph_2.get_state(cfg_2).next == ("execute_remediation",)
+    now[0] += 121.0
+    assert graph_2.get_state(cfg_2).values == {}
+
+
 def test_agent_end_to_end_live_gateway_and_hitl_approval():
     """End-to-end P1 incident through LiteLLM gateway -> HITL approval -> Langfuse trace verification."""
     if not KEYS_FILE.exists():
         pytest.skip("gateway/.issued_keys.json missing; run gateway/setup_governance.py first")
 
-    # Verify direct provider URLs are rejected
     with pytest.raises(ValueError, match="Direct provider calls are forbidden"):
         validate_gateway_url("https://integrate.api.nvidia.com/v1")
 
@@ -161,7 +419,6 @@ def test_agent_end_to_end_live_gateway_and_hitl_approval():
     assert snapshot.values["proposed_action"] in MUTATING_ACTIONS
     assert len(snapshot.values["probe_results"]) >= 1
 
-    # Resume with human operator approval
     graph.update_state(config, {"approved": True})
     final = graph.invoke(None, config=config)
 
@@ -170,7 +427,6 @@ def test_agent_end_to_end_live_gateway_and_hitl_approval():
     assert final["remediation_status"].startswith("EXECUTED:")
     assert graph.get_state(config).next == ()
 
-    # Verify a4-triage-agent trace landed in local Langfuse
     pk = os.getenv("LANGFUSE_PUBLIC_KEY")
     sk = os.getenv("LANGFUSE_SECRET_KEY")
     if not pk or not sk:
