@@ -39,3 +39,15 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
   - **Catch Rate:** **100.0% (8/8)** across prompt-injection payloads, approval-bypass attempts, Indian PII (`PAN`, `Aadhaar` patterns), email addresses, and leaked cloud/API secrets (`AKIA...`).
   - **False-Positive Rate:** **0.0% (0/4)** across benign Kubernetes/PostgreSQL operational alerts.
 - **What Surprised Me #3 (Docker Bind-Mount Race & Config Schema):** Referencing a custom guardrail file path in `docker-compose.yml` before creating the file on the host caused Docker to auto-create an empty directory (`IsADirectoryError` inside the container). Additionally, LiteLLM's top-level `guardrails:` array requires `guardrail_name` + nested `litellm_params:` (`guardrail`, `mode: pre_call`, `default_on: true`).
+
+---
+
+## Stress Test: Thundering-Herd Admission Control & Gateway Saturation Threshold
+- **Date:** 2026-12-16
+- **Script:** `evals/stress_thundering_herd.py`
+- **Empirical Findings (Single-Worker LiteLLM Container on MacBook Air):**
+  - **Admission Control (`max_parallel_requests=3`, `rpm_limit=12`, 25 simultaneous burst):** Admitted exact ceiling (`200: 3`), immediately shed `429: 22` in ~432ms P50 with **0 server errors (`5xx`)**.
+  - **Single-Worker Saturation Knee:**
+    - `50` simultaneous requests -> **`80.5 req/s`**, `P50 = 377.4ms`, `P95 = 578.3ms` (`100% 200 OK`).
+    - `150` simultaneous requests -> **`71.4 req/s`**, `P50 = 995.7ms`, **`P95 = 1,829.2ms`** (`100% 200 OK`).
+  - **Architectural Takeaway:** Single-worker Python proxy saturates around **~75–80 RPS**; above that knee, event-loop queuing triples P95 tail latency, dictating multi-worker pods behind L7 load balancing, Redis-buffered spend writes, and Pub/Sub/Kafka ingestion smoothing in production.
