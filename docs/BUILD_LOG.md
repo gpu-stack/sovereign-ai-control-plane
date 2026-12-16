@@ -62,3 +62,11 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
   - **Tenant Cache Isolation (`user`-scoped key separation):** Identical prompt sent under `team-sandbox-tight` bypassed `team-sre-prod` cache (`566.2ms` upstream call), preventing cross-tenant response leakage.
   - **Smart Tiered Routing (8 routine triage -> `triage-small` vs. 4 multi-signal RCA -> `worker-large`):** Reduced cost proxy from `0.7136` to `0.4211` units (**41.0% savings**, exceeding >=30% target) while cutting mean latency from `5,738.4ms` to `44.0ms`.
 - **What Surprised Me #4 (LiteLLM Cache Response Headers):** LiteLLM emits `x-litellm-cache-key` on cache hits rather than `x-litellm-cache-hit`, and relies on explicit `user` tenant scoping to prevent shared-namespace cache bleed across virtual keys.
+
+---
+
+## Workstream A5: Self-Hosted Langfuse Observability & Gateway Telemetry
+- **Date:** 2026-12-16
+- **Artifacts:** `docker-compose.yml`, `gateway/langfuse_v2_callback.py`, `gateway/sovereign_guardrail.py`, `gateway/litellm_config.yaml`
+- **Verification:** Local Langfuse v2 (`http://localhost:3000`) backed by dedicated `langfuse` database in `poc-postgres`; REST API `/api/public/traces` confirmed trace ingestion (`langfuse-smoke-ok`) plus pre-call guardrail security audit logging.
+- **What Surprised Me #5 (LiteLLM v3 OTLP vs. Langfuse v2 Ingestion):** `litellm:main-latest` defaults to Langfuse v3's OpenTelemetry exporter (`/api/public/otel/v1/traces`), which returns HTTP 404 against lightweight single-container `langfuse:2`. Implementing a custom async `LangfuseV2DirectLogger` targeting `/api/public/ingestion` avoided adding heavy ClickHouse/MinIO containers on the local laptop while capturing both allowed completions and pre-call guardrail blocks.

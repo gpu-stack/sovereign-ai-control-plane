@@ -33,9 +33,10 @@ litellm_settings:
   cache_params:
     type: redis
     host: os.environ/REDIS_HOST
-    port: os.environ/REDIS_PORT
+    port: 6379
     ttl: 300
     namespace: "sovereign_gateway_cache"
+  callbacks: ["langfuse_v2_callback.langfuse_v2_logger"]
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

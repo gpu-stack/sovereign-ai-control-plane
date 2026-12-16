@@ -25,6 +25,31 @@ services:
       timeout: 5s
       retries: 5
 
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: poc-langfuse
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD}@postgres:5432/langfuse
+      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+      SALT: ${LANGFUSE_SALT}
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+      LANGFUSE_INIT_ORG_ID: sovereign-org
+      LANGFUSE_INIT_ORG_NAME: Sovereign AI Control Plane
+      LANGFUSE_INIT_PROJECT_ID: sovereign-gateway-proj
+      LANGFUSE_INIT_PROJECT_NAME: Sovereign Gateway
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_INIT_USER_EMAIL: admin@local.dev
+      LANGFUSE_INIT_USER_NAME: Sandeep
+      LANGFUSE_INIT_USER_PASSWORD: AdminPassword123!
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   litellm:
     image: docker.litellm.ai/berriai/litellm:main-latest
     container_name: poc-litellm
@@ -33,6 +58,7 @@ services:
     volumes:
       - ./gateway/litellm_config.yaml:/app/config.yaml:ro
       - ./gateway/sovereign_guardrail.py:/app/sovereign_guardrail.py:ro
+      - ./gateway/langfuse_v2_callback.py:/app/langfuse_v2_callback.py:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     environment:
       PYTHONPATH: /app
@@ -43,11 +69,16 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       STORE_MODEL_IN_DB: "True"
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_HOST: http://langfuse:3000
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      langfuse:
+        condition: service_started
 
   pgadmin:
     image: dpage/pgadmin4:latest

@@ -1,6 +1,7 @@
 import re
 from typing import Any, Dict, List, Literal, Optional, Union
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from langfuse_v2_callback import langfuse_v2_logger
 
 PII_PATTERNS = {
     "EMAIL": re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
@@ -49,5 +50,12 @@ class SovereignSecurityGuardrail(CustomGuardrail):
             if isinstance(content, str):
                 violation = self._scan_text(content)
                 if violation:
-                    raise ValueError(f"[SovereignGuardrail] {violation}")
+                    err_msg = f"[SovereignGuardrail] {violation}"
+                    await langfuse_v2_logger.async_log_failure_event(
+                        kwargs={"model": data.get("model", "unknown"), "messages": messages, "exception": err_msg},
+                        response_obj=None,
+                        start_time=None,
+                        end_time=None,
+                    )
+                    raise ValueError(err_msg)
         return data
