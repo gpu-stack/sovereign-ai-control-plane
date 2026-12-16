@@ -14,10 +14,13 @@ model_list:
 
   - model_name: worker-large
     litellm_params:
-      model: openai/meta/llama-3.3-70b-instruct
+      model: openai/nvidia/nemotron-3.5-super-vl-120b-a12b
       api_base: https://integrate.api.nvidia.com/v1
       api_key: os.environ/NVIDIA_API_KEY
       rpm: 35
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: false
     model_info:
       input_cost_per_token: 0.00000080
       output_cost_per_token: 0.00000160

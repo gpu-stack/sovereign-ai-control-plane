@@ -80,3 +80,13 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
   - **Offline Unit Suite (`pytest -v evals/test_unit_*.py`):** **8 passed in 0.04s** (Verhoeff/context Aadhaar check, multipart & tool-call scanning, non-spoofable tenant cache binding, post-call response redaction, non-blocking Langfuse queue backpressure).
   - **End-to-End Integration Suite (`pytest -v evals/test_a*.py`):** **8 passed** (`A1` hard budget cutoff verified; `A2` **100.0% (9/9)** catch rate, **0.0%** false positives, zero raw PII in Langfuse audit traces; `A3` **22.3x** Redis cache speedup with non-spoofable tenant isolation + **41.4%** cost-proxy reduction).
 - **What Surprised Me #6 (Spoofable Cache Keys & Audit Trace PII Leakage):** Relying on client-supplied `user` fields allows cross-tenant cache probing, and logging raw blocked prompts to Langfuse creates a secondary PII leak inside the observability plane. Binding `data["user"]` server-side from LiteLLM's authenticated `user_api_key_dict` and running `redact_value()` prior to Langfuse ingestion closed both gaps cleanly.
+
+---
+
+## Workstream A4 & Upstream Model Cutover (`worker-large` Migration)
+- **Date:** 2026-12-16
+- **Artifacts:** `agents/triage_agent.py`, `evals/test_a4_triage_agent.py`, `gateway/litellm_config.yaml`
+- **Verification:** `pytest -v -s evals/test_a1_governance.py evals/test_a3_cache_and_routing.py evals/test_a4_triage_agent.py` -> **9 passed in 171.71s**.
+  - `A3` smart routing saved **42.0%** cost proxy (`5,875.9ms` -> `940.7ms` mean latency) and Redis caching hit **13.8x** speedup (`671.4ms` -> `48.5ms`).
+  - `A4` LangGraph agent passed offline step-cap (`step_count == 5`), HITL rejection, and live P1 incident -> HITL approval (`triage-small` -> `worker-large` -> Langfuse `a4-triage-agent` trace).
+- **What Surprised Me #7 (Upstream Model Retirement HTTP 410 & Zero-Code Gateway Cutover):** NVIDIA NIM retired `meta/llama-3.3-70b-instruct` (`HTTP 410 Gone`, confirmed `False` on `GET /v1/models`). Updating the `worker-large` alias in `gateway/litellm_config.yaml` to `openai/nvidia/nemotron-3.5-super-vl-120b-a12b` (with `chat_template_kwargs: {enable_thinking: false}`) and recreating `poc-litellm` resolved the EOL across every governance test, routing benchmark, and LangGraph agent workflow without changing a single line of agent or client application code.
