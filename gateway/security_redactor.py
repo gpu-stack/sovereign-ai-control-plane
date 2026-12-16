@@ -5,7 +5,7 @@ container as well as in fast offline unit tests.
 """
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple
 
 # Verhoeff tables for validating 12-digit Indian Aadhaar numbers.
 _VERHOEFF_D = (

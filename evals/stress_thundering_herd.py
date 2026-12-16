@@ -1,7 +1,5 @@
 import asyncio
-import json
 import os
-import statistics
 import time
 from collections import Counter
 import httpx
@@ -96,7 +94,7 @@ async def main():
         for burst in [50, 150]:
             await run_wave(
                 client,
-                f"Wave 2: Single-Container Gateway Saturation Probe",
+                "Wave 2: Single-Container Gateway Saturation Probe",
                 MASTER_KEY,
                 "mock-echo",
                 concurrency=burst,

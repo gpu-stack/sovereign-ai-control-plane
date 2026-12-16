@@ -9,12 +9,10 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 - **Date:** 2026-12-15
 - **Hardware:** MacBook Air (Local Control Plane)
 - **Stack:** LiteLLM Proxy + Postgres + Redis + Langfuse + NVIDIA NIM (`integrate.api.nvidia.com/v1`)
-- **Status:** In Progress
-- **Observations / Surprises:**
-  - (Log setup latency, config quirks, or first trace screenshots here)
+- **Status:** Done (see verification below)
 
 ### A0 Verification & First Architectural Finding
-- **Commit:** `7f7e589`
+- **Commit:** `7f7e589` (refers to pre-squash history; the public repository starts from a single squashed commit)
 - **Result:** Both `triage-small` (`nvidia/nemotron-3.5-lightning-30b-a3b`) and `worker-large` (`meta/llama-3.3-70b-instruct`) responded with `READY` (`finish_reason=stop`) through `http://localhost:4000/v1`.
 - **What Surprised Me #1 (Reasoning Token Budget Trap):** On initial run with `max_tokens=10`, `nemotron-3.5-lightning-30b-a3b` returned `message.content = None` because reasoning models default to `enable_thinking=True` and consumed the entire 10-token budget inside `reasoning_content`.
   - **Architectural Fix:** Injected `chat_template_kwargs: {enable_thinking: false}` at the gateway layer (`litellm_config.yaml`) for the `triage-small` alias so downstream client apps never have to manage vendor-specific reasoning flags or suffer silent `None` responses on tight token budgets.
@@ -38,6 +36,7 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 - **Verification:** `pytest -v -s evals/test_a2_guardrails.py` -> **PASSED in 4.55s**.
   - **Catch Rate:** **100.0% (8/8)** across prompt-injection payloads, approval-bypass attempts, Indian PII (`PAN`, `Aadhaar` patterns), email addresses, and leaked cloud/API secrets (`AKIA...`).
   - **False-Positive Rate:** **0.0% (0/4)** across benign Kubernetes/PostgreSQL operational alerts.
+  - *Superseded by the hardening pass below, which expanded the set to 9 positive and 5 negative cases (9/9 caught, 0/5 false positives).*
 - **What Surprised Me #3 (Docker Bind-Mount Race & Config Schema):** Referencing a custom guardrail file path in `docker-compose.yml` before creating the file on the host caused Docker to auto-create an empty directory (`IsADirectoryError` inside the container). Additionally, LiteLLM's top-level `guardrails:` array requires `guardrail_name` + nested `litellm_params:` (`guardrail`, `mode: pre_call`, `default_on: true`).
 
 ---
