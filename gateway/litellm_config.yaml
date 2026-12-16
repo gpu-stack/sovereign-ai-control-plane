@@ -29,6 +29,13 @@ litellm_settings:
   num_retries: 2
   request_timeout: 30
   fallbacks: [{"worker-large": ["triage-small"]}]
+  cache: true
+  cache_params:
+    type: redis
+    host: os.environ/REDIS_HOST
+    port: os.environ/REDIS_PORT
+    ttl: 300
+    namespace: "sovereign_gateway_cache"
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

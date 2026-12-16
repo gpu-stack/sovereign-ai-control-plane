@@ -51,3 +51,14 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
     - `50` simultaneous requests -> **`80.5 req/s`**, `P50 = 377.4ms`, `P95 = 578.3ms` (`100% 200 OK`).
     - `150` simultaneous requests -> **`71.4 req/s`**, `P50 = 995.7ms`, **`P95 = 1,829.2ms`** (`100% 200 OK`).
   - **Architectural Takeaway:** Single-worker Python proxy saturates around **~75–80 RPS**; above that knee, event-loop queuing triples P95 tail latency, dictating multi-worker pods behind L7 load balancing, Redis-buffered spend writes, and Pub/Sub/Kafka ingestion smoothing in production.
+
+---
+
+## Workstream A3: Redis Response Caching & Smart Complexity Routing
+- **Date:** 2026-12-16
+- **Artifacts:** `gateway/litellm_config.yaml`, `evals/test_a3_cache_and_routing.py`
+- **Verification:** `pytest -v -s evals/test_a3_cache_and_routing.py` -> **PASSED**.
+  - **Redis Response Caching (`namespace: sovereign_gateway_cache`, `ttl: 300s`):** Cold Miss `827.3ms` -> Warm Hit `29.3ms` (**28.2x speedup**).
+  - **Tenant Cache Isolation (`user`-scoped key separation):** Identical prompt sent under `team-sandbox-tight` bypassed `team-sre-prod` cache (`566.2ms` upstream call), preventing cross-tenant response leakage.
+  - **Smart Tiered Routing (8 routine triage -> `triage-small` vs. 4 multi-signal RCA -> `worker-large`):** Reduced cost proxy from `0.7136` to `0.4211` units (**41.0% savings**, exceeding >=30% target) while cutting mean latency from `5,738.4ms` to `44.0ms`.
+- **What Surprised Me #4 (LiteLLM Cache Response Headers):** LiteLLM emits `x-litellm-cache-key` on cache hits rather than `x-litellm-cache-hit`, and relies on explicit `user` tenant scoping to prevent shared-namespace cache bleed across virtual keys.
