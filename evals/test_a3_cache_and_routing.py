@@ -1,13 +1,14 @@
 import json
 import re
 import time
+from pathlib import Path
+
 import httpx
+import pytest
 from openai import OpenAI
 
-with open("gateway/.issued_keys.json") as f:
-    KEYS = json.load(f)
-
-BASE_URL = "http://localhost:4000"
+KEYS_FILE = Path("gateway/.issued_keys.json")
+BASE_URL = "http://127.0.0.1:4000"
 
 WORKLOAD = [
     ("simple", "Classify severity (P1-P4) and component in one line: Pod auth-service-6b9d OOMKilled in prod."),
@@ -34,14 +35,23 @@ COMPLEX_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+
 def select_route(prompt: str) -> str:
     if len(prompt) > 140 or COMPLEX_KEYWORDS.search(prompt):
         return "worker-large"
     return "triage-small"
 
-def test_redis_cache_hit_and_tenant_isolation():
-    prod_headers = {"Authorization": f"Bearer {KEYS['team-sre-prod']}", "Content-Type": "application/json"}
-    sandbox_headers = {"Authorization": f"Bearer {KEYS['team-sandbox-tight']}", "Content-Type": "application/json"}
+
+@pytest.fixture(scope="module")
+def issued_keys():
+    if not KEYS_FILE.exists():
+        pytest.skip("gateway/.issued_keys.json missing; run gateway/setup_governance.py first")
+    return json.loads(KEYS_FILE.read_text())
+
+
+def test_redis_cache_hit_and_non_spoofable_tenant_isolation(issued_keys):
+    prod_headers = {"Authorization": f"Bearer {issued_keys['team-sre-prod']}", "Content-Type": "application/json"}
+    sandbox_headers = {"Authorization": f"Bearer {issued_keys['team-sandbox-tight']}", "Content-Type": "application/json"}
 
     unique_alert = f"Triage alert [{int(time.time())}]: ingress-nginx 502 spike 4.1% in ap-mumbai-1."
     prod_payload = {
@@ -49,9 +59,9 @@ def test_redis_cache_hit_and_tenant_isolation():
         "messages": [{"role": "user", "content": unique_alert}],
         "temperature": 0.0,
         "max_tokens": 32,
-        "user": "team-sre-prod",
     }
-    sandbox_payload = {**prod_payload, "user": "team-sandbox-tight"}
+    # Adversarial test: sandbox tenant attempts to spoof `user: "team-sre-prod"` to steal cache hit
+    spoofed_sandbox_payload = {**prod_payload, "user": "team-sre-prod"}
 
     with httpx.Client(base_url=BASE_URL, timeout=30.0) as client:
         # 1. Cold call (Cache Miss -> hits NVIDIA upstream)
@@ -69,21 +79,27 @@ def test_redis_cache_hit_and_tenant_isolation():
         text_2 = r2.json()["choices"][0]["message"]["content"]
         cache_key_hdr = r2.headers.get("x-litellm-cache-key", "stored-in-redis")
 
-        # 3. Same alert from isolated tenant bucket (team-sandbox-tight) -> Must miss cache & call upstream
+        # 3. Spoofed call from team-sandbox-tight -> Must still miss prod cache & call upstream
         t2 = time.perf_counter()
-        r3 = client.post("/v1/chat/completions", headers=sandbox_headers, json=sandbox_payload)
+        r3 = client.post("/v1/chat/completions", headers=sandbox_headers, json=spoofed_sandbox_payload)
+        if r3.status_code == 429:
+            # Handle residual 1-minute RPM window if test_a1 ran immediately prior
+            time.sleep(61.0)
+            t2 = time.perf_counter()
+            r3 = client.post("/v1/chat/completions", headers=sandbox_headers, json=spoofed_sandbox_payload)
         isolated_ms = (time.perf_counter() - t2) * 1000.0
         assert r3.status_code == 200
 
     speedup = miss_ms / max(hit_ms, 0.1)
     print(f"\n[Redis Cache] Cold Miss: {miss_ms:.1f}ms -> Warm Hit: {hit_ms:.1f}ms | Speedup: {speedup:.1f}x (cache_key={cache_key_hdr[:16]}...)")
-    print(f"[Tenant Isolation] Sandbox isolated call latency: {isolated_ms:.1f}ms (cache miss verified)")
+    print(f"[Tenant Isolation] Spoofed sandbox call latency: {isolated_ms:.1f}ms (cache miss verified)")
     assert text_1 == text_2
     assert hit_ms < (miss_ms * 0.25)
     assert isolated_ms > (hit_ms * 2.5)
 
-def test_smart_routing_cost_proxy_reduction():
-    client = OpenAI(base_url=f"{BASE_URL}/v1", api_key=KEYS["team-sre-prod"], max_retries=1)
+
+def test_smart_routing_cost_proxy_reduction(issued_keys):
+    client = OpenAI(base_url=f"{BASE_URL}/v1", api_key=issued_keys["team-sre-prod"], max_retries=1)
 
     baseline_cost = 0.0
     baseline_latencies = []
@@ -98,6 +114,7 @@ def test_smart_routing_cost_proxy_reduction():
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
             max_tokens=48,
+            extra_body={"cache": {"no-cache": True}},
         )
         base_ms = (time.perf_counter() - t0) * 1000.0
         base_tokens = resp_base.usage.total_tokens if resp_base.usage else 60
@@ -112,6 +129,7 @@ def test_smart_routing_cost_proxy_reduction():
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
             max_tokens=48,
+            extra_body={"cache": {"no-cache": True}},
         )
         rt_ms = (time.perf_counter() - t1) * 1000.0
         rt_tokens = resp_routed.usage.total_tokens if resp_routed.usage else 60

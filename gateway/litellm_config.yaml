@@ -8,6 +8,9 @@ model_list:
       extra_body:
         chat_template_kwargs:
           enable_thinking: false
+    model_info:
+      input_cost_per_token: 0.00000015
+      output_cost_per_token: 0.00000060
 
   - model_name: worker-large
     litellm_params:
@@ -15,12 +18,28 @@ model_list:
       api_base: https://integrate.api.nvidia.com/v1
       api_key: os.environ/NVIDIA_API_KEY
       rpm: 35
+    model_info:
+      input_cost_per_token: 0.00000080
+      output_cost_per_token: 0.00000160
+
+  - model_name: mock-echo
+    litellm_params:
+      model: openai/mock-echo
+      mock_response: "OK"
+    model_info:
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
 
 guardrails:
   - guardrail_name: sovereign-pre-call-guard
     litellm_params:
       guardrail: sovereign_guardrail.SovereignSecurityGuardrail
       mode: pre_call
+      default_on: true
+  - guardrail_name: sovereign-post-call-guard
+    litellm_params:
+      guardrail: sovereign_guardrail.SovereignSecurityGuardrail
+      mode: post_call
       default_on: true
 
 litellm_settings:
@@ -34,6 +53,7 @@ litellm_settings:
     type: redis
     host: os.environ/REDIS_HOST
     port: 6379
+    password: os.environ/REDIS_PASSWORD
     ttl: 300
     namespace: "sovereign_gateway_cache"
   callbacks: ["langfuse_v2_callback.langfuse_v2_logger"]

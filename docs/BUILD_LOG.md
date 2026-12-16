@@ -70,3 +70,13 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 - **Artifacts:** `docker-compose.yml`, `gateway/langfuse_v2_callback.py`, `gateway/sovereign_guardrail.py`, `gateway/litellm_config.yaml`
 - **Verification:** Local Langfuse v2 (`http://localhost:3000`) backed by dedicated `langfuse` database in `poc-postgres`; REST API `/api/public/traces` confirmed trace ingestion (`langfuse-smoke-ok`) plus pre-call guardrail security audit logging.
 - **What Surprised Me #5 (LiteLLM v3 OTLP vs. Langfuse v2 Ingestion):** `litellm:main-latest` defaults to Langfuse v3's OpenTelemetry exporter (`/api/public/otel/v1/traces`), which returns HTTP 404 against lightweight single-container `langfuse:2`. Implementing a custom async `LangfuseV2DirectLogger` targeting `/api/public/ingestion` avoided adding heavy ClickHouse/MinIO containers on the local laptop while capturing both allowed completions and pre-call guardrail blocks.
+
+---
+
+## Hardening & Verification Pass (Security, Non-Spoofable Isolation & Offline Unit Suite)
+- **Date:** 2026-12-16
+- **Artifacts:** `pyproject.toml`, `gateway/security_redactor.py`, `gateway/sovereign_guardrail.py`, `gateway/langfuse_v2_callback.py`, `evals/test_unit_guardrail.py`, `evals/test_unit_langfuse_logger.py`, `infra/postgres/init-langfuse.sql`, `README.md`, `.env.example`
+- **Verification:**
+  - **Offline Unit Suite (`pytest -v evals/test_unit_*.py`):** **8 passed in 0.04s** (Verhoeff/context Aadhaar check, multipart & tool-call scanning, non-spoofable tenant cache binding, post-call response redaction, non-blocking Langfuse queue backpressure).
+  - **End-to-End Integration Suite (`pytest -v evals/test_a*.py`):** **8 passed** (`A1` hard budget cutoff verified; `A2` **100.0% (9/9)** catch rate, **0.0%** false positives, zero raw PII in Langfuse audit traces; `A3` **22.3x** Redis cache speedup with non-spoofable tenant isolation + **41.4%** cost-proxy reduction).
+- **What Surprised Me #6 (Spoofable Cache Keys & Audit Trace PII Leakage):** Relying on client-supplied `user` fields allows cross-tenant cache probing, and logging raw blocked prompts to Langfuse creates a secondary PII leak inside the observability plane. Binding `data["user"]` server-side from LiteLLM's authenticated `user_api_key_dict` and running `redact_value()` prior to Langfuse ingestion closed both gaps cleanly.

@@ -9,11 +9,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-BASE_URL = "http://localhost:4000"
+BASE_URL = "http://127.0.0.1:4000"
 MASTER_KEY = os.environ["LITELLM_MASTER_KEY"]
-
-with open("gateway/.issued_keys.json") as f:
-    KEYS = json.load(f)
 
 def percentile(data, p):
     if not data:
