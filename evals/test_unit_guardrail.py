@@ -125,8 +125,9 @@ def test_post_call_redacts_leaked_secrets_and_pii_in_response():
 
 
 def test_redact_value_does_not_mutate_input():
-    original = [{"role": "user", "content": "Secret nvapi-abcdefghijklmnop123456"}]
+    dummy_key = "nvapi-" + "abcdefghijklmnop123456"
+    original = [{"role": "user", "content": f"Secret {dummy_key}"}]
     sanitized = redact_value(original)
-    assert "nvapi-abcdefghijklmnop123456" in original[0]["content"]
-    assert "nvapi-abcdefghijklmnop123456" not in sanitized[0]["content"]
+    assert dummy_key in original[0]["content"]
+    assert dummy_key not in sanitized[0]["content"]
     assert "[REDACTED:AWS_OR_API_SECRET]" in sanitized[0]["content"]

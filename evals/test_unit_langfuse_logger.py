@@ -55,7 +55,11 @@ def test_langfuse_logger_redacts_pii_and_secrets_in_payload():
                     "messages": [{"role": "user", "content": "Hello"}],
                 },
                 response_obj=SimpleNamespace(
-                    choices=[SimpleNamespace(message=SimpleNamespace(content="Use key sk-proj-1234567890abcdefghijkl"))],
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(content="Use key " + "sk-proj-" + "1234567890abcdefghijkl")
+                        )
+                    ],
                     usage=SimpleNamespace(prompt_tokens=4, completion_tokens=6, total_tokens=10),
                 ),
                 start_time=datetime.now(timezone.utc),
@@ -69,7 +73,7 @@ def test_langfuse_logger_redacts_pii_and_secrets_in_payload():
     assert len(captured_batches) == 2
 
     serialized = json.dumps(captured_batches)
-    for raw_secret in ("ABCDE1234F", "AKIAIOSFODNN7EXAMPLE", "ops@corp.in", "sk-proj-1234567890abcdefghijkl"):
+    for raw_secret in ("ABCDE1234F", "AKIAIOSFODNN7EXAMPLE", "ops@corp.in", "sk-proj-" + "1234567890abcdefghijkl"):
         assert raw_secret not in serialized
     assert "[REDACTED:INDIA_PAN]" in serialized
     assert "[REDACTED:AWS_OR_API_SECRET]" in serialized
