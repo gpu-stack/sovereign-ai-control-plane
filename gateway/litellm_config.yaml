@@ -16,6 +16,13 @@ model_list:
       api_key: os.environ/NVIDIA_API_KEY
       rpm: 35
 
+guardrails:
+  - guardrail_name: sovereign-pre-call-guard
+    litellm_params:
+      guardrail: sovereign_guardrail.SovereignSecurityGuardrail
+      mode: pre_call
+      default_on: true
+
 litellm_settings:
   drop_params: true
   set_verbose: false

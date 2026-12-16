@@ -29,3 +29,13 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
   2. `team-sandbox-tight` was blocked (`400/403`) from accessing `worker-large`.
   3. `team-sandbox-tight` enforced strict `2 RPM` / micro-budget caps (`429/400`).
 - **What Surprised Me #2 (Client SDK Retry Masking):** On the initial test run, `pytest` took `64.77s` and failed to raise `RateLimitError` because the default OpenAI Python SDK (`max_retries=2`) silently intercepted LiteLLM's `429` response, backed off for ~60 seconds until the RPM window reset, and retried. Disabling hidden SDK retries (`max_retries=0`) surfaced the `429` immediately in `3.39s`—confirming why client retry policies must be explicitly governed to prevent thundering-herd amplification (Failure Mode #1).
+
+---
+
+## Workstream A2: Sovereign Guardrails (PII & Prompt-Injection Defense)
+- **Date:** 2026-12-16
+- **Artifacts:** `gateway/sovereign_guardrail.py`, `gateway/litellm_config.yaml`, `evals/test_a2_guardrails.py`
+- **Verification:** `pytest -v -s evals/test_a2_guardrails.py` -> **PASSED in 4.55s**.
+  - **Catch Rate:** **100.0% (8/8)** across prompt-injection payloads, approval-bypass attempts, Indian PII (`PAN`, `Aadhaar` patterns), email addresses, and leaked cloud/API secrets (`AKIA...`).
+  - **False-Positive Rate:** **0.0% (0/4)** across benign Kubernetes/PostgreSQL operational alerts.
+- **What Surprised Me #3 (Docker Bind-Mount Race & Config Schema):** Referencing a custom guardrail file path in `docker-compose.yml` before creating the file on the host caused Docker to auto-create an empty directory (`IsADirectoryError` inside the container). Additionally, LiteLLM's top-level `guardrails:` array requires `guardrail_name` + nested `litellm_params:` (`guardrail`, `mode: pre_call`, `default_on: true`).
