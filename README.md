@@ -12,12 +12,12 @@ Today the inference plane is hosted NVIDIA NIM endpoints (build.nvidia.com). The
 
 ## Results at a glance
 
-Measured on a single MacBook Air running the full stack in Docker Compose against hosted NVIDIA endpoints. Numbers vary between runs; ranges below cover the runs recorded in the build log. Sample sizes are small and listed honestly in [Known limitations](#known-limitations).
+Measured on an Apple M2 MacBook Air (8.0 GB RAM, macOS-15.6-arm64) running the full stack in Docker Compose. Figures **vary by run** (for example, cold-start vs. warm worker state); stress-test rows below quote the exact 3-run ranges from [docs/results/](docs/results/) (`stress_thundering_herd_run1.json` through `run3.json`, commit `892f82f`). Sample sizes are small and listed honestly in [Known limitations](#known-limitations).
 
 | Area | Result | Evidence |
 | :--- | :--- | :--- |
-| Admission control | 25-request burst against `max_parallel_requests=3`: 3 admitted, 22 shed with `429`, **0 server `5xx`**, shed latency under 0.5 s (P50) | [evals/stress_thundering_herd.py](evals/stress_thundering_herd.py) |
-| Gateway capacity | Single Python worker saturates near **75-80 requests/s**; P95 rises from about 0.6 s at 50 concurrent to about 1.8-2.1 s at 150 | [evals/stress_thundering_herd.py](evals/stress_thundering_herd.py) |
+| Admission control | 25-request burst against `max_parallel_requests=3`: **3 admitted (`200`), 22 shed (`429`), 0 server `5xx`** across all 3 runs; shed P50 latency `259.9–1,139.9 ms` (varies by run) | [run1](docs/results/stress_thundering_herd_run1.json), [run2](docs/results/stress_thundering_herd_run2.json), [run3](docs/results/stress_thundering_herd_run3.json) |
+| Gateway capacity | Single Python worker (`mock-echo`): at 50 concurrent, `47.5–80.7 req/s` (`P95 = 588.9–995.2 ms`); at 150 concurrent, `44.6–58.1 req/s` (`P95 = 2,342.2–2,754.7 ms`); 100% `200 OK`, figures vary by run | [run1](docs/results/stress_thundering_herd_run1.json), [run2](docs/results/stress_thundering_herd_run2.json), [run3](docs/results/stress_thundering_herd_run3.json) |
 | Guardrails | **9/9** injection, PII and secret payloads blocked; **0/5** false positives on operational logs (including 12-digit trace IDs) | [evals/test_a2_guardrails.py](evals/test_a2_guardrails.py) |
 | Caching | Repeat-request speedup of about **14x-28x**; a spoofed `user` field cannot read another tenant's cache | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
 | Routing | About **41-42% lower cost proxy** routing routine alerts to `triage-small` and complex RCAs to `worker-large` (12 prompts; quality not yet scored) | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
@@ -153,7 +153,7 @@ Note: [docs/BUILD_LOG.md](docs/BUILD_LOG.md) labels the Langfuse observability w
 
 | Layer | This repository | Production target |
 | :--- | :--- | :--- |
-| Gateway compute | One LiteLLM worker (about 75-80 RPS knee) | Stateless pods behind an L7 ingress, autoscaled on CPU and event-loop lag |
+| Gateway compute | One LiteLLM worker (`47.5–80.7 req/s` at 50 concurrent; `44.6–58.1 req/s` at 150 concurrent; varies by run) | Stateless pods behind an L7 ingress, autoscaled on CPU and event-loop lag |
 | State and cache | Single Postgres 16 and Redis 7 with local volumes | Managed multi-AZ Postgres, Redis Cluster or Sentinel, buffered spend writes |
 | Observability | Single-container Langfuse v2 | Langfuse v3 with ClickHouse and object storage, OpenTelemetry export |
 | Inference | Hosted NVIDIA NIM plus a `mock-echo` model | Hybrid: hosted APIs for low-sensitivity traffic, on-prem vLLM or NIM on sovereign GPUs for confidential workloads |
