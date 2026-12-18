@@ -11,9 +11,10 @@ import httpx
 from openai import APIConnectionError, BadRequestError, RateLimitError
 from pydantic import ValidationError
 import pytest
+import redis
 from dotenv import load_dotenv
 
-from agents.redis_store import TTLMemoryRedis
+from agents.redis_store import PlainRedisSaver, TTLMemoryRedis
 from agents.triage_agent import (
     DEFAULT_GATEWAY_URL,
     KEYS_FILE,
@@ -90,6 +91,7 @@ def test_agent_step_cap_enforced_offline():
     graph = build_triage_graph(
         client=fake_client,
         key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
         max_steps=5,
     )
     config = {"configurable": {"thread_id": "test-a4-loop-cap"}}
@@ -135,6 +137,7 @@ def test_agent_hitl_interrupt_and_rejection_offline():
     graph = build_triage_graph(
         client=fake_client,
         key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
     )
     config = {"configurable": {"thread_id": "test-a4-hitl-reject"}}
 
@@ -262,6 +265,7 @@ def test_agent_backoff_jitter_seedable_offline():
     graph = build_triage_graph(
         client=_FakeOpenAIClient(flaky_graph_handler, api_key="sk-fake-sre"),
         key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
         max_retries=3,
         base_retry_delay=0.2,
         rng=random.Random(99),
@@ -282,6 +286,7 @@ def test_agent_per_tool_auth_denial_traced_offline():
     graph = build_triage_graph(
         client=fake_client,
         key_team_map={"sk-fake-sandbox": "team-sandbox-tight"},
+        use_in_memory_redis=True,
         trace_sink=captured_traces.append,
     )
     cfg = {"configurable": {"thread_id": "policy-deny-1"}}
@@ -336,6 +341,7 @@ def test_agent_tool_argument_validation_offline():
     graph = build_triage_graph(
         client=_FakeOpenAIClient(injected_service_handler, api_key="sk-fake-sre"),
         key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
         trace_sink=captured_traces.append,
     )
     cfg = {"configurable": {"thread_id": "arg-validation-1"}}
@@ -404,6 +410,7 @@ def test_agent_team_bound_from_key_and_ignores_state_override_offline():
     graph = build_triage_graph(
         client=fake_client,
         key_team_map={"sk-fake-sandbox": "team-sandbox-tight"},
+        use_in_memory_redis=True,
         trace_sink=captured_traces.append,
     )
     cfg = {"configurable": {"thread_id": "team-bind-override"}}
@@ -432,6 +439,7 @@ def test_agent_unknown_or_missing_team_key_denies_all_offline():
     graph = build_triage_graph(
         client=fake_client,
         key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
         trace_sink=captured_traces.append,
     )
     cfg = {"configurable": {"thread_id": "team-unknown-deny"}}
@@ -453,8 +461,56 @@ def test_agent_unknown_or_missing_team_key_denies_all_offline():
     assert len(captured_traces) == 4
 
 
+def test_agent_defaults_to_real_redis_and_requires_explicit_in_memory_flag_offline():
+    """Default graph must wire a real redis.Redis client; TTLMemoryRedis requires use_in_memory_redis=True."""
+    fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sre")
+
+    default_graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+    )
+    assert isinstance(default_graph.checkpointer, PlainRedisSaver)
+    assert isinstance(default_graph.checkpointer.client, redis.Redis)
+
+    mem_graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
+    )
+    assert isinstance(mem_graph.checkpointer, PlainRedisSaver)
+    assert isinstance(mem_graph.checkpointer.client, TTLMemoryRedis)
+
+
+def test_plain_redis_saver_put_uses_pipeline_and_client_has_timeout_offline():
+    """PlainRedisSaver.put must batch writes via Redis pipeline, and gateway client must set timeout."""
+    gw_client = build_gateway_client(api_key="sk-fake-sre", timeout=12.5)
+    assert gw_client.timeout == 12.5
+
+    class _SpyTTLRedis(TTLMemoryRedis):
+        def __init__(self):
+            super().__init__()
+            self.pipeline_calls = 0
+
+        def pipeline(self):
+            self.pipeline_calls += 1
+            return super().pipeline()
+
+    spy = _SpyTTLRedis()
+    fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sre")
+    graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+        redis_client=spy,
+    )
+    graph.invoke(
+        {"incident_alert": "P1: payment-worker OOMKilled"},
+        config={"configurable": {"thread_id": "pipeline-spy-1"}},
+    )
+    assert spy.pipeline_calls >= 1
+
+
 def test_agent_end_to_end_live_gateway_and_hitl_approval():
-    """End-to-end P1 incident through LiteLLM gateway -> HITL approval -> Langfuse trace verification."""
+    """End-to-end P1 incident through LiteLLM gateway -> real Redis -> HITL approval -> Langfuse trace."""
     if not KEYS_FILE.exists():
         pytest.skip("gateway/.issued_keys.json missing; run gateway/setup_governance.py first")
 
@@ -465,6 +521,10 @@ def test_agent_end_to_end_live_gateway_and_hitl_approval():
     assert str(client.base_url).startswith("http://localhost:4000/v1")
 
     graph = build_triage_graph(client=client)
+    assert isinstance(graph.checkpointer, PlainRedisSaver)
+    assert isinstance(graph.checkpointer.client, redis.Redis)
+    assert graph.checkpointer.client.ping() is True
+
     thread_id = f"test-a4-live-{int(time.time())}"
     config = {"configurable": {"thread_id": thread_id}}
 
@@ -474,30 +534,37 @@ def test_agent_end_to_end_live_gateway_and_hitl_approval():
         "with 18.4% 5xx errors."
     )
 
-    paused = graph.invoke({"incident_alert": alert}, config=config)
-    snapshot = graph.get_state(config)
+    idemp_key = None
+    try:
+        paused = graph.invoke({"incident_alert": alert}, config=config)
+        snapshot = graph.get_state(config)
 
-    print(
-        f"\n[A4 Live Paused] severity={snapshot.values.get('severity')}, "
-        f"models={snapshot.values.get('models_called')}, "
-        f"proposed_action={snapshot.values.get('proposed_action')}, "
-        f"next={snapshot.next}"
-    )
+        print(
+            f"\n[A4 Live Paused] severity={snapshot.values.get('severity')}, "
+            f"models={snapshot.values.get('models_called')}, "
+            f"proposed_action={snapshot.values.get('proposed_action')}, "
+            f"next={snapshot.next}"
+        )
 
-    assert snapshot.next == ("execute_remediation",)
-    assert paused["remediation_executed"] is False
-    assert snapshot.values["severity"] == "P1"
-    assert snapshot.values["models_called"] == [TRIAGE_MODEL, RCA_MODEL]
-    assert snapshot.values["proposed_action"] in MUTATING_ACTIONS
-    assert len(snapshot.values["probe_results"]) >= 1
+        assert snapshot.next == ("execute_remediation",)
+        assert paused["remediation_executed"] is False
+        assert snapshot.values["severity"] == "P1"
+        assert snapshot.values["models_called"] == [TRIAGE_MODEL, RCA_MODEL]
+        assert snapshot.values["proposed_action"] in MUTATING_ACTIONS
+        assert len(snapshot.values["probe_results"]) >= 1
 
-    graph.update_state(config, {"approved": True})
-    final = graph.invoke(None, config=config)
+        graph.update_state(config, {"approved": True})
+        final = graph.invoke(None, config=config)
+        idemp_key = final.get("idempotency_key")
 
-    print(f"[A4 Live Resumed] status={final['remediation_status']} | summary={final['final_summary']}")
-    assert final["remediation_executed"] is True
-    assert final["remediation_status"].startswith("EXECUTED:")
-    assert graph.get_state(config).next == ()
+        print(f"[A4 Live Resumed] status={final['remediation_status']} | summary={final['final_summary']}")
+        assert final["remediation_executed"] is True
+        assert final["remediation_status"].startswith("EXECUTED:")
+        assert graph.get_state(config).next == ()
+    finally:
+        graph.checkpointer.delete_thread(thread_id)
+        if idemp_key:
+            graph.checkpointer.client.delete(idemp_key)
 
     pk = os.getenv("LANGFUSE_PUBLIC_KEY")
     sk = os.getenv("LANGFUSE_SECRET_KEY")

@@ -20,9 +20,10 @@ from agents.policies import (
     ToolPolicy,
     emit_policy_denial_trace,
 )
-from agents.redis_store import IdempotencyStore, PlainRedisSaver, TTLMemoryRedis
+from agents.redis_store import IdempotencyStore, PlainRedisSaver, TTLMemoryRedis, build_redis_client
 
 DEFAULT_GATEWAY_URL = os.getenv("LITELLM_GATEWAY_URL", "http://localhost:4000/v1")
+DEFAULT_GATEWAY_TIMEOUT = 30.0
 KEYS_FILE = Path("gateway/.issued_keys.json")
 TRIAGE_MODEL = "triage-small"
 RCA_MODEL = "worker-large"
@@ -162,11 +163,12 @@ def build_gateway_client(
     api_key: Optional[str] = None,
     keys_path: Path = KEYS_FILE,
     team: str = "team-sre-prod",
+    timeout: float = DEFAULT_GATEWAY_TIMEOUT,
 ) -> OpenAI:
     validated_url = validate_gateway_url(base_url)
     token = api_key or load_team_key(team=team, keys_path=keys_path)
     # Disable hidden SDK retries so gateway 429/5xx are governed by our explicit backoff+jitter loop.
-    return OpenAI(base_url=validated_url, api_key=token, max_retries=0)
+    return OpenAI(base_url=validated_url, api_key=token, max_retries=0, timeout=timeout)
 
 
 def resolve_team_for_client(
@@ -247,6 +249,7 @@ def build_triage_graph(
     key_team_map: Optional[Mapping[str, str]] = None,
     checkpointer: Optional[Any] = None,
     redis_client: Optional[Any] = None,
+    use_in_memory_redis: bool = False,
     checkpoint_ttl_seconds: int = 3600,
     idempotency_store: Optional[IdempotencyStore] = None,
     idempotency_window_seconds: int = 300,
@@ -263,7 +266,12 @@ def build_triage_graph(
     """Build and compile the hardened, bounded LangGraph incident-triage state machine."""
     llm = client or build_gateway_client()
     bound_team = resolve_team_for_client(llm, keys_path=keys_path, key_team_map=key_team_map)
-    shared_redis = redis_client if redis_client is not None else TTLMemoryRedis()
+    if redis_client is not None:
+        shared_redis = redis_client
+    elif use_in_memory_redis:
+        shared_redis = TTLMemoryRedis()
+    else:
+        shared_redis = build_redis_client()
     saver = checkpointer if checkpointer is not None else PlainRedisSaver(
         shared_redis, ttl_seconds=checkpoint_ttl_seconds
     )

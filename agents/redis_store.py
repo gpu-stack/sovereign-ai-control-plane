@@ -41,6 +41,25 @@ def _decode_typed(type_tag: str, b64_payload: str) -> Tuple[str, bytes]:
     return type_tag, base64.b64decode(b64_payload.encode("ascii"))
 
 
+class _TTLMemoryPipeline:
+    """Minimal Redis pipeline wrapper for TTLMemoryRedis."""
+
+    def __init__(self, target: "TTLMemoryRedis"):
+        self._target = target
+        self._ops: List[Callable[[], Any]] = []
+
+    def hset(self, key: str, field: Any = None, value: Any = None, mapping: Optional[Dict[Any, Any]] = None):
+        self._ops.append(lambda: self._target.hset(key, field=field, value=value, mapping=mapping))
+        return self
+
+    def expire(self, key: str, seconds: int):
+        self._ops.append(lambda: self._target.expire(key, seconds))
+        return self
+
+    def execute(self) -> List[Any]:
+        return [op() for op in self._ops]
+
+
 class TTLMemoryRedis:
     """Thread-safe, TTL-aware in-memory Redis subset for offline unit tests."""
 
@@ -155,6 +174,10 @@ class TTLMemoryRedis:
                 if (key in self._strings or key in self._hashes) and fnmatch.fnmatch(key, match):
                     valid.append(key.encode("utf-8"))
         return iter(valid)
+
+
+    def pipeline(self, transaction: bool = True) -> _TTLMemoryPipeline:
+        return _TTLMemoryPipeline(self)
 
 
 def build_redis_client(
@@ -411,21 +434,23 @@ class PlainRedisSaver(BaseCheckpointSaver[str]):
         for k, v in new_versions.items():
             typed = self.serde.dumps_typed(values[k]) if k in values else ("empty", b"")
             blob_mapping[f"{k}:{v}"] = json.dumps(_encode_typed(typed))
-        if blob_mapping:
-            self.client.hset(blobs_key, mapping=blob_mapping)
-            self.client.expire(blobs_key, self.ttl_seconds)
-
         ckpt_type, ckpt_b64 = _encode_typed(self.serde.dumps_typed(c))
         meta_type, meta_b64 = _encode_typed(self.serde.dumps_typed(get_checkpoint_metadata(config, metadata)))
         parent_id = config["configurable"].get("checkpoint_id")
-
         ckpt_key = self._ckpt_key(thread_id, checkpoint_ns)
-        self.client.hset(
+
+        pipe = self.client.pipeline()
+        if blob_mapping:
+            pipe.hset(blobs_key, mapping=blob_mapping)
+            pipe.expire(blobs_key, self.ttl_seconds)
+
+        pipe.hset(
             ckpt_key,
             checkpoint["id"],
             json.dumps([ckpt_type, ckpt_b64, meta_type, meta_b64, parent_id]),
         )
-        self.client.expire(ckpt_key, self.ttl_seconds)
+        pipe.expire(ckpt_key, self.ttl_seconds)
+        pipe.execute()
 
         return {
             "configurable": {
