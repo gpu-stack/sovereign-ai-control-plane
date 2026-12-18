@@ -1,0 +1,80 @@
+{
+  "date": "2026-12-16T10:54:26.474737+00:00",
+  "git_commit": "892f82f",
+  "hardware": {
+    "os": "macOS-15.6-arm64-arm-64bit",
+    "arch": "arm64",
+    "cpu_count": 8,
+    "cpu_model": "Apple M2",
+    "memory_gb": 8.0
+  },
+  "results": [
+    {
+      "label": "Wave 1: Admission Control & Load Shedding (Limit: 3 parallel / 12 RPM)",
+      "model": "mock-echo",
+      "concurrency": 25,
+      "wall_s": 0.317,
+      "throughput_rps": 78.9,
+      "status_counts": {
+        "200": 3,
+        "429": 22
+      },
+      "ok_latency_ms": {
+        "p50": 279.4,
+        "p95": 284.5,
+        "max": 285.1
+      },
+      "shed_latency_ms": {
+        "p50": 271.7,
+        "p95": 311.7
+      },
+      "overall_latency_ms": {
+        "p50": 277.6,
+        "p95": 311.1,
+        "p99": 313.3
+      }
+    },
+    {
+      "label": "Wave 2: Single-Container Gateway Saturation Probe",
+      "model": "mock-echo",
+      "concurrency": 50,
+      "wall_s": 1.012,
+      "throughput_rps": 49.4,
+      "status_counts": {
+        "200": 50
+      },
+      "ok_latency_ms": {
+        "p50": 571.5,
+        "p95": 931.3,
+        "max": 948.9
+      },
+      "shed_latency_ms": null,
+      "overall_latency_ms": {
+        "p50": 571.5,
+        "p95": 931.3,
+        "p99": 943.7
+      }
+    },
+    {
+      "label": "Wave 2: Single-Container Gateway Saturation Probe",
+      "model": "mock-echo",
+      "concurrency": 150,
+      "wall_s": 3.364,
+      "throughput_rps": 44.6,
+      "status_counts": {
+        "200": 150
+      },
+      "ok_latency_ms": {
+        "p50": 1741.5,
+        "p95": 2754.7,
+        "max": 3117.5
+      },
+      "shed_latency_ms": null,
+      "overall_latency_ms": {
+        "p50": 1741.5,
+        "p95": 2754.7,
+        "p99": 2974.5
+      }
+    }
+  ]
+}

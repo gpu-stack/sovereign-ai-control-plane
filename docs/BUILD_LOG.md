@@ -3,6 +3,8 @@
 ## Purpose
 Empirical build log documenting architecture decisions, failure-mode tests, and GPU sizing benchmarks for Storyline A (Governed Control Plane) and Storyline B (Sovereign Inference Plane).
 
+> **Workstream Label Mapping (Plan Alignment):** In this log, the self-hosted Langfuse observability entry below is labeled **"Workstream A5"** for historical build order, whereas in the project plan **Langfuse observability belongs to Workstream A0** (environment, gateway, and Langfuse skeleton) and **A5 is reserved for the failure-mode test suite** (8 scenarios: thundering herd, input injection/PII, runaway loop, duplicate-event idempotency, tool-argument injection, state eviction, provider-outage fallback, and approval race).
+
 ---
 
 ## Workstream A0: Environment & Gateway Smoke Test
@@ -12,7 +14,7 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 - **Status:** Done (see verification below)
 
 ### A0 Verification & First Architectural Finding
-- **Commit:** `7f7e589` (refers to pre-squash history; the public repository starts from a single squashed commit)
+- **Commit:** `7f7e589`
 - **Result:** Both `triage-small` (`nvidia/nemotron-3.5-lightning-30b-a3b`) and `worker-large` (`meta/llama-3.3-70b-instruct`) responded with `READY` (`finish_reason=stop`) through `http://localhost:4000/v1`.
 - **What Surprised Me #1 (Reasoning Token Budget Trap):** On initial run with `max_tokens=10`, `nemotron-3.5-lightning-30b-a3b` returned `message.content = None` because reasoning models default to `enable_thinking=True` and consumed the entire 10-token budget inside `reasoning_content`.
   - **Architectural Fix:** Injected `chat_template_kwargs: {enable_thinking: false}` at the gateway layer (`litellm_config.yaml`) for the `triage-small` alias so downstream client apps never have to manage vendor-specific reasoning flags or suffer silent `None` responses on tight token budgets.
@@ -43,13 +45,19 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 
 ## Stress Test: Thundering-Herd Admission Control & Gateway Saturation Threshold
 - **Date:** 2026-12-16
-- **Script:** `evals/stress_thundering_herd.py`
-- **Empirical Findings (Single-Worker LiteLLM Container on MacBook Air):**
-  - **Admission Control (`max_parallel_requests=3`, `rpm_limit=12`, 25 simultaneous burst):** Admitted exact ceiling (`200: 3`), immediately shed `429: 22` in ~432ms P50 with **0 server errors (`5xx`)**.
-  - **Single-Worker Saturation Knee:**
-    - `50` simultaneous requests -> **`80.5 req/s`**, `P50 = 377.4ms`, `P95 = 578.3ms` (`100% 200 OK`).
-    - `150` simultaneous requests -> **`71.4 req/s`**, `P50 = 995.7ms`, **`P95 = 1,829.2ms`** (`100% 200 OK`).
-  - **Architectural Takeaway:** Single-worker Python proxy saturates around **~75–80 RPS**; above that knee, event-loop queuing triples P95 tail latency, dictating multi-worker pods behind L7 load balancing, Redis-buffered spend writes, and Pub/Sub/Kafka ingestion smoothing in production.
+- **Commit & Hardware:** `892f82f` on Apple M2 (`8.0 GB` RAM, `8` CPUs, `macOS-15.6-arm64-arm-64bit`)
+- **Script & Raw JSON Artifacts:** `evals/stress_thundering_herd.py` -> [`docs/results/stress_thundering_herd_run1.json`](results/stress_thundering_herd_run1.json), [`stress_thundering_herd_run2.json`](results/stress_thundering_herd_run2.json), [`stress_thundering_herd_run3.json`](results/stress_thundering_herd_run3.json)
+- **Empirical Findings (3 Consecutive Runs; figures vary by run):**
+  - **Admission Control (`max_parallel_requests=3`, `rpm_limit=12`, 25 simultaneous burst against `mock-echo`):** Admitted exact ceiling (`200: 3`), shed `429: 22` with **0 server errors (`5xx`)** on all 3 runs. `429` shed P50 latency was `1,139.9 ms` (run 1), `259.9 ms` (run 2), and `271.7 ms` (run 3); throughput ranged `20.5–84.8 req/s`.
+  - **Single-Worker Saturation Probe (Master Key against `mock-echo`, 100% `200 OK` across all runs):**
+
+| Run | 50-Burst Throughput | 50-Burst P50 / P95 | 150-Burst Throughput | 150-Burst P50 / P95 | Source JSON |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Run 1 | `47.5 req/s` | `520.4 ms` / `995.2 ms` | `58.0 req/s` | `1,371.3 ms` / `2,398.8 ms` | [run1](results/stress_thundering_herd_run1.json) |
+| Run 2 | `80.7 req/s` | `351.4 ms` / `588.9 ms` | `58.1 req/s` | `1,327.3 ms` / `2,342.2 ms` | [run2](results/stress_thundering_herd_run2.json) |
+| Run 3 | `49.4 req/s` | `571.5 ms` / `931.3 ms` | `44.6 req/s` | `1,741.5 ms` / `2,754.7 ms` | [run3](results/stress_thundering_herd_run3.json) |
+
+  - **Architectural Takeaway:** Single-worker Python proxy numbers **vary by run** (`47.5–80.7 req/s` at 50 concurrent, `44.6–58.1 req/s` at 150 concurrent), with P95 tail latency rising to `2,342.2–2,754.7 ms` under 150 simultaneous requests. Production requires multi-worker pods behind L7 load balancing, Redis-buffered spend writes, and async queue/broker smoothing.
 
 ---
 
@@ -64,7 +72,7 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 
 ---
 
-## Workstream A5: Self-Hosted Langfuse Observability & Gateway Telemetry
+## Workstream A5 (Log Label; Project Plan = A0): Self-Hosted Langfuse Observability & Gateway Telemetry
 - **Date:** 2026-12-16
 - **Artifacts:** `docker-compose.yml`, `gateway/langfuse_v2_callback.py`, `gateway/sovereign_guardrail.py`, `gateway/litellm_config.yaml`
 - **Verification:** Local Langfuse v2 (`http://localhost:3000`) backed by dedicated `langfuse` database in `poc-postgres`; REST API `/api/public/traces` confirmed trace ingestion (`langfuse-smoke-ok`) plus pre-call guardrail security audit logging.

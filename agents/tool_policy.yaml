@@ -1,0 +1,41 @@
+# Per-team tool and target authorization policy for agents/triage_agent.py.
+# Unknown teams default to deny-all.
+teams:
+  team-sre-prod:
+    allowed_probes:
+      - check_pod_health
+      - fetch_service_logs
+      - query_prometheus_metrics
+    allowed_mutations:
+      - restart_deployment
+      - rollback_release
+      - scale_deployment
+    allowed_namespaces:
+      - prod-core
+      - prod-payments
+      - staging
+    allowed_services:
+      - payment-worker
+      - checkout-api
+      - auth-service
+      - ingress-gateway
+      - primary-db
+
+  team-sandbox-tight:
+    allowed_probes:
+      - check_pod_health
+    allowed_mutations: []
+    allowed_namespaces:
+      - sandbox
+    allowed_services:
+      - payment-worker
+      - echo-worker
+
+  team-budget-capped:
+    allowed_probes:
+      - check_pod_health
+    allowed_mutations: []
+    allowed_namespaces:
+      - sandbox
+    allowed_services:
+      - payment-worker
