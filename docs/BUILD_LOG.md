@@ -125,3 +125,15 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 Queried directly from `http://127.0.0.1:3000/api/public/traces?limit=50`:
 - **By Trace Name:** `gateway-nvidia/nemotron-3.5-lightning-30b-a3b` (`16`), `gateway-nvidia/nemotron-3.5-super-vl-120b-a12b` (`16`), `blocked-or-failed-triage-small` (`11`), `blocked-or-failed-outage-probe` (`2`), `a5-outage-fallback` (`2`), `a4-triage-agent` (`2`), `blocked-or-failed-worker-large` (`1`).
 - **By Tag:** `sovereign-gateway` (`46`), `guardrail-blocked` (`10`), `failure-or-guardrail` (`4`), `a4-agent` (`2`), `langgraph` (`2`), `a5-failure-mode` (`2`), `fallback` (`2`).
+
+### 4. Visual Verification Evidence (LiteLLM & Langfuse Screenshots)
+
+| Workstream / Test Case | What the Screenshot Shows | Capture |
+| :--- | :--- | :--- |
+| **A0 / A3: Model Aliases & Zero-Code Cutover** | LiteLLM Model Management displaying `triage-small` (`nemotron-3.5-light...`, `$0.15/$0.60`) and migrated `worker-large` (`nemotron-3.5-super...`, `$0.80/$1.60`) | ![LiteLLM Model Management](images/01-litellm-model-tiers.png) |
+| **A1: Multi-Team Virtual Keys & Budget Cutoff** | LiteLLM Virtual Keys table showing masked keys (`sk-...`) across all 4 teams and the hard `$0` spend cutoff bar triggered on `team-budget-capped` (`< $0.0001 of $0`) | ![LiteLLM Virtual Keys](images/02-litellm-virtual-keys-budgets.png) |
+| **A2: Pre-Call Blocking & Zero-Leak Telemetry** | Langfuse trace `1c3e4243` (`blocked-or-failed-triage-small`): pre-call guardrail blocked `AWS_OR_API_SECRET` while `redact_value()` scrubbed both `[REDACTED:INDIA_PAN]` and `[REDACTED:AWS_OR_API_SECRET]` before trace ingestion | ![Langfuse Guardrail Redaction](images/03-langfuse-guardrail-pii-redaction.png) |
+| **A3: Tenant-Bound Redis Cache Hit** | Langfuse trace `25697a39`: repeat triage alert served with `cache_hit: true` under server-bound `User ID: team-sre-prod` | ![Langfuse Cache Hit](images/04-langfuse-redis-cache-hit.png) |
+| **A3: Smart Complexity Routing (`triage-small`)** | Langfuse trace `e7b79fb5` (`gateway-nvidia/nemotron-3.5-lightning-30b-a3b`): routine P2 Kafka consumer lag alert classified in `0.43s` (`cache_hit: false`) | ![Langfuse Smart Routing](images/05-langfuse-smart-routing-small.png) |
+| **A4: Bounded Triage Agent (`a4-triage-agent`)** | Langfuse trace tagged `a4-agent` + `langgraph`: P1 `CrashLoopBackOff` alert classified into strict JSON (`planned_probes`, `needs_more_probes: false`) in `0.77s` | ![Langfuse A4 Triage Agent](images/06-langfuse-a4-triage-agent.jpg) |
+| **A0 / A3 / A5: Request Logs & `mock-echo` Fallback** | LiteLLM Request Logs timeline showing live `team-sre-prod` inference (`0.40s`–`1.51s`), cache hits (`0.00s`), and `openai/mock-echo` outage-fallback requests (`0.01s`–`0.02s`) | ![LiteLLM Request Logs](images/07-litellm-request-logs-fallback.jpg) |
