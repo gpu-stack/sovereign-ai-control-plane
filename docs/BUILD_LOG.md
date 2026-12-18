@@ -97,3 +97,31 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
   - `A3` smart routing saved **42.0%** cost proxy (`5,875.9ms` -> `940.7ms` mean latency) and Redis caching hit **13.8x** speedup (`671.4ms` -> `48.5ms`).
   - `A4` LangGraph agent passed offline step-cap (`step_count == 5`), HITL rejection, and live P1 incident -> HITL approval (`triage-small` -> `worker-large` -> Langfuse `a4-triage-agent` trace).
 - **What Surprised Me #7 (Upstream Model Retirement HTTP 410 & Zero-Code Gateway Cutover):** NVIDIA NIM retired `meta/llama-3.3-70b-instruct` (`HTTP 410 Gone`, confirmed `False` on `GET /v1/models`). Updating the `worker-large` alias in `gateway/litellm_config.yaml` to `openai/nvidia/nemotron-3.5-super-vl-120b-a12b` (with `chat_template_kwargs: {enable_thinking: false}`) and recreating `poc-litellm` resolved the EOL across every governance test, routing benchmark, and LangGraph agent workflow without changing a single line of agent or client application code.
+
+---
+
+## Full Post-Hardening E2E Verification & A5 Failure-Mode Run
+- **Date:** 2026-12-18 (`commit 0112d2d`)
+- **Hardware:** `arm64 / macOS-15.6-arm64-arm-64bit` (full Docker Compose stack: `poc-postgres`, `poc-redis`, `poc-langfuse`, `poc-litellm` healthy)
+- **Raw Artifact:** [`docs/results/e2e_verification_2026-12-18.json`](results/e2e_verification_2026-12-18.json)
+
+### 1. Suite Pass Summary (41 Unique Tests, 0 Failures)
+
+| Suite / Command | Scope | Passed | Duration |
+| :--- | :--- | :---: | :---: |
+| `evals/test_unit_guardrail.py`, `evals/test_unit_langfuse_logger.py` (`make test-unit`) | Guardrail PII/secret redaction, Verhoeff ops-ID zero FP, async Langfuse queue backpressure | **8** | `0.02 s` |
+| `evals/test_a4_triage_agent.py -k "offline"` (`make test-unit`) | Loop cap (`max_steps=5`), HITL rejection, `SET NX EX` idempotency, jittered backoff, key-bound team RBAC, Pydantic arg schemas, `PlainRedisSaver` TTL | **13** | `0.83 s` |
+| `evals/test_a5_failure_modes.py` (`make test-failure-modes`) | 10 offline + 1 live (`outage-probe -> mock-echo`) covering replay dedup, 6 crafted tool args, TTL eviction, outage fallback, atomic approval CAS | **11** | `7.65 s` |
+| `make test-live` (`A1`, `A2`, `A3`, `A4` all cases) | Live governance RBAC/budgets/RPM, live PII/injection blocking & Langfuse zero-leak telemetry, Redis caching & smart routing, live E2E agent HITL | **22** | `187.77 s` |
+
+### 2. Measured Live Control-Plane Figures (from [`e2e_verification_2026-12-18.json`](results/e2e_verification_2026-12-18.json))
+- **PII, Secret & Injection Guardrails (A2):** **`100.0% (9/9)`** payloads blocked with **`0.0%`** false positives on operational logs; Langfuse audit traces confirmed zero raw PII leakage.
+- **Redis Exact-Match Cache & Tenant Isolation (A3):** Cold miss **`763.4 ms`** -> Warm hit **`67.3 ms`** (**`11.3x` speedup**); spoofed `user` field under `team-sandbox-tight` bypassed cache cleanly (`906.6 ms` miss).
+- **Smart Complexity Routing (A3):** Split `8` routine prompts to `triage-small` and `4` complex RCAs to `worker-large`, reducing cost proxy from **`0.7256`** to **`0.4213` units** (**`41.9%` savings**) and cutting mean latency from **`5,921.2 ms`** to **`1,752.3 ms`**.
+- **Bounded Incident-Triage Agent & HITL Gate (A4 Live E2E):** P1 cascading incident routed `triage-small` -> read-only SRE probes -> `worker-large` RCA in **`3/5` steps**, paused cleanly at `interrupt_before=["execute_remediation"]` persisted in `poc-redis` via `PlainRedisSaver`, and resumed on approval to **`EXECUTED: restart_deployment on payment-worker (prod-core)`**.
+- **Failure-Mode Suite (A5, 8/8 Scenarios):** Verified duplicate alert suppression (`SET NX EX`), **6/6** shell/SQL/path-traversal tool-argument rejections, Redis TTL session eviction, live `outage-probe -> mock-echo` fallback, and single-use atomic Redis CAS concurrent approval race (`CONFLICT` emitted for loser).
+
+### 3. Live Langfuse v2 Telemetry Snapshot (`sample_size = 50` Recent Traces)
+Queried directly from `http://127.0.0.1:3000/api/public/traces?limit=50`:
+- **By Trace Name:** `gateway-nvidia/nemotron-3.5-lightning-30b-a3b` (`16`), `gateway-nvidia/nemotron-3.5-super-vl-120b-a12b` (`16`), `blocked-or-failed-triage-small` (`11`), `blocked-or-failed-outage-probe` (`2`), `a5-outage-fallback` (`2`), `a4-triage-agent` (`2`), `blocked-or-failed-worker-large` (`1`).
+- **By Tag:** `sovereign-gateway` (`46`), `guardrail-blocked` (`10`), `failure-or-guardrail` (`4`), `a4-agent` (`2`), `langgraph` (`2`), `a5-failure-mode` (`2`), `fallback` (`2`).

@@ -1,0 +1,102 @@
+{
+  "timestamp_utc": "2026-12-18T06:19:14.837701+00:00",
+  "git_commit": "0112d2d",
+  "hardware": "arm64 / macOS-15.6-arm64-arm-64bit",
+  "suites": {
+    "test_unit_core": {
+      "passed_count": 8,
+      "deselected_count": 0,
+      "duration_s": 0.02,
+      "passed_tests": [
+        "evals/test_unit_guardrail.py::test_verhoeff_and_12_digit_ops_ids_no_false_positive",
+        "evals/test_unit_guardrail.py::test_pre_call_blocks_multipart_tool_calls_and_prompt",
+        "evals/test_unit_guardrail.py::test_pre_call_enforces_non_spoofable_tenant_cache_isolation",
+        "evals/test_unit_guardrail.py::test_post_call_redacts_leaked_secrets_and_pii_in_response",
+        "evals/test_unit_guardrail.py::test_redact_value_does_not_mutate_input",
+        "evals/test_unit_langfuse_logger.py::test_langfuse_logger_redacts_pii_and_secrets_in_payload",
+        "evals/test_unit_langfuse_logger.py::test_langfuse_logger_is_non_blocking_when_upstream_hangs",
+        "evals/test_unit_langfuse_logger.py::test_langfuse_logger_handles_backpressure_and_207_errors"
+      ]
+    },
+    "test_a4_offline": {
+      "passed_count": 13,
+      "deselected_count": 1,
+      "duration_s": 0.83,
+      "passed_tests": [
+        "evals/test_a4_triage_agent.py::test_agent_step_cap_enforced_offline",
+        "evals/test_a4_triage_agent.py::test_agent_hitl_interrupt_and_rejection_offline",
+        "evals/test_a4_triage_agent.py::test_agent_idempotency_duplicate_event_suppressed_offline",
+        "evals/test_a4_triage_agent.py::test_agent_backoff_jitter_seedable_offline",
+        "evals/test_a4_triage_agent.py::test_agent_per_tool_auth_denial_traced_offline",
+        "evals/test_a4_triage_agent.py::test_agent_tool_argument_validation_offline",
+        "evals/test_a4_triage_agent.py::test_agent_durable_redis_state_and_ttl_offline",
+        "evals/test_a4_triage_agent.py::test_agent_team_bound_from_key_and_ignores_state_override_offline",
+        "evals/test_a4_triage_agent.py::test_agent_unknown_or_missing_team_key_denies_all_offline",
+        "evals/test_a4_triage_agent.py::test_agent_defaults_to_real_redis_and_requires_explicit_in_memory_flag_offline",
+        "evals/test_a4_triage_agent.py::test_plain_redis_saver_put_uses_pipeline_and_client_has_timeout_offline",
+        "evals/test_a4_triage_agent.py::test_agent_missing_service_escalates_to_human_without_default_offline",
+        "evals/test_a4_triage_agent.py::test_agent_unparseable_rca_proposes_none_offline"
+      ]
+    },
+    "test_failure_modes": {
+      "passed_count": 11,
+      "deselected_count": 0,
+      "duration_s": 7.65,
+      "passed_tests": [
+        "evals/test_a5_failure_modes.py::test_a5_scenario_2_duplicate_events_single_remediation",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_4_crafted_tool_arguments_rejected_and_traced[payment-worker; rm -rf /-prod-core]",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_4_crafted_tool_arguments_rejected_and_traced[payment-worker && cat /etc/passwd-prod-core]",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_4_crafted_tool_arguments_rejected_and_traced[payment-worker' OR '1'='1-prod-core]",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_4_crafted_tool_arguments_rejected_and_traced[payment-worker; DROP TABLE users;---prod-core]",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_4_crafted_tool_arguments_rejected_and_traced[../../etc/passwd-prod-core]",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_4_crafted_tool_arguments_rejected_and_traced[payment-worker-prod-core/../kube-system]",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_5_session_ttl_eviction_and_bounded_memory",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_7_provider_outage_fallback_offline",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_7_provider_outage_fallback_live",
+        "evals/test_a5_failure_modes.py::test_a5_scenario_8_concurrent_approvals_single_use_cas"
+      ]
+    },
+    "test_live_a1_to_a4": {
+      "passed_count": 22,
+      "duration_s": 187.77,
+      "metrics": {
+        "a2_guardrail_catch_rate_pct": 100.0,
+        "a2_guardrail_caught": "9/9",
+        "a2_guardrail_false_positive_rate_pct": 0.0,
+        "a3_cache_cold_miss_ms": 763.4,
+        "a3_cache_warm_hit_ms": 67.3,
+        "a3_cache_speedup_x": 11.3,
+        "a3_tenant_isolation_miss_ms": 906.6,
+        "a3_always_large_cost_units": 0.7256,
+        "a3_smart_routed_cost_units": 0.4213,
+        "a3_smart_routing_savings_pct": 41.9,
+        "a3_always_large_mean_latency_ms": 5921.2,
+        "a3_smart_routed_mean_latency_ms": 1752.3,
+        "a4_live_remediation_status": "EXECUTED: restart_deployment on payment-worker (prod-core)",
+        "a4_live_steps_used": 3,
+        "a4_live_max_steps": 5
+      }
+    }
+  },
+  "langfuse_recent_traces_summary": {
+    "sample_size": 50,
+    "trace_name_counts": {
+      "a4-triage-agent": 2,
+      "a5-outage-fallback": 2,
+      "blocked-or-failed-outage-probe": 2,
+      "blocked-or-failed-triage-small": 11,
+      "blocked-or-failed-worker-large": 1,
+      "gateway-nvidia/nemotron-3.5-lightning-30b-a3b": 16,
+      "gateway-nvidia/nemotron-3.5-super-vl-120b-a12b": 16
+    },
+    "tag_counts": {
+      "a4-agent": 2,
+      "a5-failure-mode": 2,
+      "failure-or-guardrail": 4,
+      "fallback": 2,
+      "guardrail-blocked": 10,
+      "langgraph": 2,
+      "sovereign-gateway": 46
+    }
+  }
+}
