@@ -22,7 +22,7 @@ Measured on an Apple M2 MacBook Air (8.0 GB RAM, macOS-15.6-arm64) running the f
 | Caching | Repeat-request speedup of about **14x-28x**; a spoofed `user` field cannot read another tenant's cache | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
 | Routing | About **41-42% lower cost proxy** routing routine alerts to `triage-small` and complex RCAs to `worker-large` (12 prompts; quality not yet scored) | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
 | Agent safety | Loop ceiling of 5 steps and a human approval gate before any mutating action | [evals/test_a4_triage_agent.py](evals/test_a4_triage_agent.py) |
-| Offline test suite | 10 tests run with no Docker and no LLM calls in about a second | `make test-unit` |
+| Offline test suite | 21 tests run with no Docker and no LLM calls in under 2 seconds | `make test-unit` |
 
 ---
 
@@ -34,7 +34,7 @@ A control plane separates policy, identity, routing and observability from the d
 | :--- | :--- | :--- |
 | **Control plane** | Authentication, team virtual keys, model RBAC, USD budgets, RPM/TPM admission control, guardrails, tenant-isolated caching, fallback routing, audit telemetry | LiteLLM Proxy plus custom hooks ([sovereign_guardrail.py](gateway/sovereign_guardrail.py), [security_redactor.py](gateway/security_redactor.py), [langfuse_v2_callback.py](gateway/langfuse_v2_callback.py)), backed by PostgreSQL and Redis |
 | **Inference plane** | Stateless token generation behind logical tier aliases (`triage-small`, `worker-large`) | Hosted NVIDIA NIM today; on-prem vLLM planned (Storyline B) |
-| **Agent plane** | Bounded multi-step reasoning with a hard loop ceiling and human approval before state changes | [agents/triage_agent.py](agents/triage_agent.py): LangGraph with `MemorySaver` and `interrupt_before` |
+| **Agent plane** | Bounded multi-step reasoning with a hard loop ceiling, team policy, idempotency and human approval before state changes | [agents/triage_agent.py](agents/triage_agent.py): LangGraph with `PlainRedisSaver` (TTL), `SET NX EX` idempotency, [tool_policy.yaml](agents/tool_policy.yaml), and `interrupt_before` |
 
 Because applications only use logical aliases, a model retirement or provider change is a gateway config change. When NVIDIA retired `meta/llama-3.3-70b-instruct` (`HTTP 410 Gone`), moving `worker-large` to a different model needed no change to agent or client code ([build log finding #7](docs/BUILD_LOG.md)).
 
@@ -138,7 +138,7 @@ This repository implements Storyline A of a two-part project plan. Storyline B a
 | A1 | Gateway governance: virtual keys, budgets, rate limits | Done |
 | A2 | Guardrails (pre and post call) | Done; larger evaluation set planned |
 | A3 | Tiered routing and tenant-isolated exact-match cache | Done; quality scoring planned |
-| A4 | Bounded LangGraph triage agent with human approval | Done; durable checkpointer planned |
+| A4 | Bounded LangGraph triage agent with human approval | Done (`PlainRedisSaver` with TTL, `SET NX EX` idempotency, backoff+jitter retry, `tool_policy.yaml`, strict Pydantic arg schemas, and `interrupt_before`) |
 | A5 | Failure-mode suite (8 scenarios, each with test, mitigation, detection) | In progress. Covered: thundering herd, input injection and PII, runaway loop. Remaining: duplicate-event idempotency, tool-argument injection, state eviction, provider-outage fallback, approval race |
 | A6 | Evaluation harness and CI regression gate | In progress. CI runs the offline suite; threshold-based quality gate planned |
 | A7 | Packaging: README, diagrams, results report, demo script | In progress |
@@ -168,7 +168,7 @@ Note: [docs/BUILD_LOG.md](docs/BUILD_LOG.md) labels the Langfuse observability w
 - **Small evaluation sets.** The guardrail eval uses 9 positive and 5 negative cases; the routing result uses 12 prompts and measures cost, not answer quality. Treat percentages as indicative.
 - **Cost figures are a proxy.** Prices in `model_info` are assumed reference values; the free hosted tier has no per-token billing.
 - **Cache is exact-match.** Semantic caching is not implemented.
-- **Agent state is in memory.** `MemorySaver` loses pending approvals on restart; production needs a durable checkpointer.
+- **Agent state uses plain Redis hashes with TTL.** `PlainRedisSaver` persists checkpoints on `redis:7-alpine` with a 3600s default TTL (`TTLMemoryRedis` is allowed only via `use_in_memory_redis=True` for tests); it supports exact `thread_id` resume rather than RediSearch cross-thread queries (see [ADR-002](docs/adr/002-agent-state.md)).
 - **Single-machine performance.** Throughput numbers come from a laptop and one worker; they show where the knee is, not production capacity.
 - **Hosted endpoints are for prototyping.** Free-tier limits and terms can change; load tests use the gateway's own admission control rather than sustained upstream traffic.
 
@@ -184,8 +184,13 @@ sovereign-ai-control-plane/
 ├── requirements.txt                  # pinned Python dependencies
 ├── .github/workflows/ci.yml          # lint, offline tests, compose config check
 ├── docs/
+│   ├── AUDIT_A4.md                   # Workstream A4 security/reliability audit and remediation record
 │   ├── BUILD_LOG.md                  # dated findings, measurements and "what surprised me" notes
-│   └── adr/001-gateway-and-provider-abstraction.md
+│   ├── adr/
+│   │   ├── 001-gateway-and-provider-abstraction.md
+│   │   └── 002-agent-state.md        # plain-Redis TTL checkpointer vs Redis Stack modules
+│   └── results/
+│       └── stress_thundering_herd_run{1,2,3}.json
 ├── infra/postgres/init-langfuse.sql  # creates the langfuse database on a clean volume
 ├── gateway/
 │   ├── litellm_config.yaml           # tiers, fallbacks, pricing, cache, guardrails, callbacks
@@ -195,15 +200,18 @@ sovereign-ai-control-plane/
 │   ├── setup_governance.py           # idempotent virtual-key provisioning (--rotate supported)
 │   └── smoke_test.py                 # readiness check for both model tiers
 ├── agents/
-│   └── triage_agent.py               # bounded LangGraph SRE triage agent
+│   ├── policies.py                   # YAML team authorization + strict Pydantic arg schemas
+│   ├── redis_store.py                # SET NX EX idempotency store + PlainRedisSaver (TTL)
+│   ├── tool_policy.yaml              # per-team allowed probes, mutations, namespaces, services
+│   └── triage_agent.py               # bounded LangGraph SRE triage agent (key-bound team, backoff+jitter)
 └── evals/
-    ├── test_unit_guardrail.py        # offline guardrail and tenant-binding tests
-    ├── test_unit_langfuse_logger.py  # offline logger resilience tests
+    ├── test_unit_guardrail.py        # 5 offline guardrail, redaction and tenant-binding tests
+    ├── test_unit_langfuse_logger.py  # 3 offline non-blocking logger and zero-leak tests
     ├── test_a1_governance.py         # live RBAC, rate-limit and budget tests
     ├── test_a2_guardrails.py         # live guardrail catch and false-positive eval
     ├── test_a3_cache_and_routing.py  # live cache, isolation and routing tests
-    ├── test_a4_triage_agent.py       # offline loop-cap and approval tests, live end-to-end
-    └── stress_thundering_herd.py     # burst admission and saturation profile
+    ├── test_a4_triage_agent.py       # 13 offline hardening/safety tests + 1 live end-to-end
+    └── stress_thundering_herd.py     # burst admission and saturation profile (--json-out)
 ```
 
 ## Further reading

@@ -28,7 +28,7 @@ Measured results are recorded in [docs/BUILD_LOG.md](../BUILD_LOG.md):
 
 ## Consequences and trade-offs
 
-- **Single choke point.** The gateway is now a critical dependency. The local setup runs one worker that saturates near 75-80 requests/s; production needs stateless replicas behind a load balancer and a managed database and cache.
+- **Single choke point.** The gateway is now a critical dependency. The local single-worker setup measured `47.5–80.7 req/s` at 50 concurrent requests and `44.6–58.1 req/s` at 150 concurrent requests across 3 runs (`docs/results/stress_thundering_herd_run1.json`–`run3.json`, varying by run); production needs stateless replicas behind a load balancer and a managed database and cache.
 - **Python proxy overhead.** Added latency and throughput limits are acceptable for LLM workloads, where model latency dominates, but must be measured per deployment.
 - **Guardrail coverage.** Regex and checksum guardrails are fast and deterministic but miss semantic attacks; a classifier or NER sidecar is the planned next layer.
 - **Version coupling.** The proxy's default Langfuse exporter targets Langfuse v3, so a custom v2 ingestion logger was written to avoid heavier infrastructure locally (finding #5).
