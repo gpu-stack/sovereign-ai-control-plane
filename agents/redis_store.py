@@ -507,8 +507,10 @@ class PlainRedisSaver(BaseCheckpointSaver[str]):
             updates[field] = json.dumps([task_id, channel, val_type, val_b64, task_path])
 
         if updates:
-            self.client.hset(writes_key, mapping=updates)
-            self.client.expire(writes_key, self.ttl_seconds)
+            pipe = self.client.pipeline()
+            pipe.hset(writes_key, mapping=updates)
+            pipe.expire(writes_key, self.ttl_seconds)
+            pipe.execute()
 
     def delete_thread(self, thread_id: str) -> None:
         keys = []

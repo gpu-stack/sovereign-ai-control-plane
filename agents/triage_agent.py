@@ -160,12 +160,14 @@ def load_team_sre_key(keys_path: Path = KEYS_FILE) -> str:
 
 
 def build_gateway_client(
+    team: str,
     base_url: str = DEFAULT_GATEWAY_URL,
     api_key: Optional[str] = None,
     keys_path: Path = KEYS_FILE,
-    team: str = "team-sre-prod",
     timeout: float = DEFAULT_GATEWAY_TIMEOUT,
 ) -> OpenAI:
+    if not isinstance(team, str) or not team.strip():
+        raise ValueError("team must be a non-empty string")
     validated_url = validate_gateway_url(base_url)
     token = api_key or load_team_key(team=team, keys_path=keys_path)
     # Disable hidden SDK retries so gateway 429/5xx are governed by our explicit backoff+jitter loop.
@@ -246,6 +248,7 @@ def _infer_service_name(alert: str) -> Optional[str]:
 def build_triage_graph(
     client: Optional[Any] = None,
     *,
+    team: Optional[str] = None,
     keys_path: Path = KEYS_FILE,
     key_team_map: Optional[Mapping[str, str]] = None,
     checkpointer: Optional[Any] = None,
@@ -264,7 +267,12 @@ def build_triage_graph(
     trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
 ):
     """Build and compile the hardened, bounded LangGraph incident-triage state machine."""
-    llm = client or build_gateway_client()
+    if client is not None:
+        llm = client
+    else:
+        if not team:
+            raise ValueError("Either client or team must be provided to build_triage_graph")
+        llm = build_gateway_client(team=team, keys_path=keys_path)
     bound_team = resolve_team_for_client(llm, keys_path=keys_path, key_team_map=key_team_map)
     if redis_client is not None:
         shared_redis = redis_client
