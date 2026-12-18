@@ -1,3 +1,6 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["evals"]
+markers = [
+    "live: requires running Docker Compose stack (LiteLLM, Redis, Langfuse)",
+]

@@ -21,6 +21,8 @@ jobs:
         run: |
           python -m pytest -v evals/test_unit_guardrail.py evals/test_unit_langfuse_logger.py
           python -m pytest -v evals/test_a4_triage_agent.py -k "offline"
+      - name: Failure-mode tests (offline)
+        run: python -m pytest -v evals/test_a5_failure_modes.py -m "not live"
 
   compose-config:
     runs-on: ubuntu-latest

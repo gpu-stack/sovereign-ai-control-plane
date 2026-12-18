@@ -186,22 +186,47 @@ class ToolPolicy:
         return None
 
 
+def emit_agent_audit_trace(
+    *,
+    model: str,
+    user: str,
+    message: str,
+    exception: str,
+    audit_status: str,
+    tags: list,
+    extra: Optional[Dict[str, Any]] = None,
+    trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> None:
+    """Emit a redacted agent security or reliability audit event to Langfuse."""
+    event: Dict[str, Any] = {
+        "model": model,
+        "user": user or "unknown",
+        "messages": [{"role": "system", "content": redact_text(message)}],
+        "exception": redact_text(exception),
+        "audit_status": audit_status,
+        "tags": list(tags),
+    }
+    if extra:
+        event.update(extra)
+    if trace_sink is not None:
+        trace_sink(event)
+    if langfuse_v2_logger is not None:
+        langfuse_v2_logger.enqueue_failure_event(kwargs=event)
+
+
 def emit_policy_denial_trace(
     denial: Dict[str, Any],
     *,
     trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> None:
     """Emit a structured security audit event to Langfuse (and optional test sink)."""
-    event = {
-        "model": "a4-tool-policy",
-        "user": denial.get("team", "unknown"),
-        "messages": [{"role": "system", "content": redact_text(str(denial.get("reason", "")))}],
-        "exception": redact_text(f"[{denial.get('error', 'TOOL_ACCESS_DENIED')}] {denial}"),
-        "audit_status": "tool_policy_denied",
-        "tags": ["a4-agent", "tool-policy-denied"],
-        "denial": denial,
-    }
-    if trace_sink is not None:
-        trace_sink(event)
-    if langfuse_v2_logger is not None:
-        langfuse_v2_logger.enqueue_failure_event(kwargs=event)
+    emit_agent_audit_trace(
+        model="a4-tool-policy",
+        user=str(denial.get("team", "unknown")),
+        message=str(denial.get("reason", "")),
+        exception=f"[{denial.get('error', 'TOOL_ACCESS_DENIED')}] {denial}",
+        audit_status="tool_policy_denied",
+        tags=["a4-agent", "tool-policy-denied"],
+        extra={"denial": denial},
+        trace_sink=trace_sink,
+    )

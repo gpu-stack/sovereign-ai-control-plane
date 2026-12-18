@@ -33,6 +33,16 @@ model_list:
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
+  - model_name: outage-probe
+    litellm_params:
+      model: openai/outage-probe
+      api_base: http://127.0.0.1:59999/v1
+      api_key: sk-unreachable-test-only
+      timeout: 1
+    model_info:
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
 guardrails:
   - guardrail_name: sovereign-pre-call-guard
     litellm_params:
@@ -50,7 +60,9 @@ litellm_settings:
   set_verbose: false
   num_retries: 2
   request_timeout: 30
-  fallbacks: [{"worker-large": ["triage-small"]}]
+  fallbacks:
+    - {"worker-large": ["triage-small"]}
+    - {"outage-probe": ["mock-echo"]}
   cache: true
   cache_params:
     type: redis

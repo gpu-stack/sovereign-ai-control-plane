@@ -523,8 +523,11 @@ def test_agent_defaults_to_real_redis_and_requires_explicit_in_memory_flag_offli
 
 
 def test_plain_redis_saver_put_uses_pipeline_and_client_has_timeout_offline():
-    """PlainRedisSaver.put must batch writes via Redis pipeline, and gateway client must set timeout."""
-    gw_client = build_gateway_client(api_key="sk-fake-sre", timeout=12.5)
+    """PlainRedisSaver.put/put_writes must batch writes via Redis pipeline, and client requires team+timeout."""
+    with pytest.raises(TypeError):
+        build_gateway_client()  # type: ignore[call-arg]
+
+    gw_client = build_gateway_client(team="team-sre-prod", api_key="sk-fake-sre", timeout=12.5)
     assert gw_client.timeout == 12.5
 
     class _SpyTTLRedis(TTLMemoryRedis):
@@ -547,7 +550,16 @@ def test_plain_redis_saver_put_uses_pipeline_and_client_has_timeout_offline():
         {"incident_alert": "P1: payment-worker OOMKilled"},
         config={"configurable": {"thread_id": "pipeline-spy-1"}},
     )
-    assert spy.pipeline_calls >= 1
+    put_pipelines = spy.pipeline_calls
+    assert put_pipelines >= 1
+
+    before_put_writes = spy.pipeline_calls
+    graph.checkpointer.put_writes(
+        {"configurable": {"thread_id": "pipeline-spy-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-1"}},
+        [("channel_a", {"ok": True})],
+        task_id="task-1",
+    )
+    assert spy.pipeline_calls == before_put_writes + 1
 
 
 def test_agent_missing_service_escalates_to_human_without_default_offline():
@@ -622,7 +634,7 @@ def test_agent_end_to_end_live_gateway_and_hitl_approval():
     with pytest.raises(ValueError, match="Direct provider calls are forbidden"):
         validate_gateway_url("https://integrate.api.nvidia.com/v1")
 
-    client = build_gateway_client(base_url=DEFAULT_GATEWAY_URL)
+    client = build_gateway_client(team="team-sre-prod", base_url=DEFAULT_GATEWAY_URL)
     assert str(client.base_url).startswith("http://localhost:4000/v1")
 
     graph = build_triage_graph(client=client)

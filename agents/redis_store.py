@@ -11,6 +11,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import uuid
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -166,6 +167,16 @@ class TTLMemoryRedis:
                 self._expires_at.pop(key, None)
             return removed
 
+    def compare_and_delete(self, key: str, expected_value: Any) -> bool:
+        """Atomically delete `key` only if its current value equals `expected_value`."""
+        with self._lock:
+            self._purge_if_expired(key)
+            if self._strings.get(key) != self._to_bytes(expected_value):
+                return False
+            self._strings.pop(key, None)
+            self._expires_at.pop(key, None)
+            return True
+
     def scan_iter(self, match: str = "*") -> Iterator[bytes]:
         with self._lock:
             all_keys = list(set(self._strings.keys()) | set(self._hashes.keys()))
@@ -253,6 +264,38 @@ class IdempotencyStore:
 
     def is_claimed(self, key: str) -> bool:
         return self.client.get(key) is not None
+
+
+class ApprovalTokenStore:
+    """Single-use HITL approval tokens consumed via atomic compare-and-set in Redis."""
+
+    _CAS_DELETE_LUA = (
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+        "return redis.call('DEL', KEYS[1]) "
+        "end return 0"
+    )
+
+    def __init__(self, client: Any, *, default_ttl_seconds: int = 3600):
+        self.client = client
+        self.default_ttl_seconds = default_ttl_seconds
+
+    @staticmethod
+    def derive_key(thread_id: str) -> str:
+        return f"a4:approval:{thread_id}"
+
+    def issue(self, thread_id: str, *, ttl_seconds: Optional[int] = None) -> str:
+        token = uuid.uuid4().hex
+        ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds
+        self.client.set(self.derive_key(thread_id), token, ex=ttl)
+        return token
+
+    def consume_cas(self, thread_id: str, expected_token: str) -> bool:
+        if not thread_id or not expected_token:
+            return False
+        key = self.derive_key(thread_id)
+        if hasattr(self.client, "compare_and_delete"):
+            return bool(self.client.compare_and_delete(key, expected_token))
+        return bool(self.client.eval(self._CAS_DELETE_LUA, 1, key, expected_token.encode("utf-8")))
 
 
 class PlainRedisSaver(BaseCheckpointSaver[str]):
@@ -507,8 +550,10 @@ class PlainRedisSaver(BaseCheckpointSaver[str]):
             updates[field] = json.dumps([task_id, channel, val_type, val_b64, task_path])
 
         if updates:
-            self.client.hset(writes_key, mapping=updates)
-            self.client.expire(writes_key, self.ttl_seconds)
+            pipe = self.client.pipeline()
+            pipe.hset(writes_key, mapping=updates)
+            pipe.expire(writes_key, self.ttl_seconds)
+            pipe.execute()
 
     def delete_thread(self, thread_id: str) -> None:
         keys = []

@@ -1,6 +1,6 @@
 PY := .venv/bin/python
 
-.PHONY: setup up down smoke governance test-unit test-live stress lint
+.PHONY: setup up down smoke governance test-unit test-live test-failure-modes stress lint
 
 setup:
 	python3 -m venv .venv
@@ -24,6 +24,9 @@ test-unit:
 
 test-live:
 	$(PY) -m pytest -v -s evals/test_a1_governance.py evals/test_a2_guardrails.py evals/test_a3_cache_and_routing.py evals/test_a4_triage_agent.py
+
+test-failure-modes:
+	$(PY) -m pytest -v -s evals/test_a5_failure_modes.py
 
 stress:
 	$(PY) evals/stress_thundering_herd.py
