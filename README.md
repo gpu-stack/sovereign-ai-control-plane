@@ -195,7 +195,9 @@ sovereign-ai-control-plane/
 │   ├── adr/
 │   │   ├── 001-gateway-and-provider-abstraction.md
 │   │   └── 002-agent-state.md        # plain-Redis TTL checkpointer vs Redis Stack modules
+│   ├── images/                       # verified LiteLLM & Langfuse UI captures (01–07)
 │   └── results/
+│       ├── e2e_verification_2026-12-18.json
 │       └── stress_thundering_herd_run{1,2,3}.json
 ├── infra/postgres/init-langfuse.sql  # creates the langfuse database on a clean volume
 ├── gateway/
