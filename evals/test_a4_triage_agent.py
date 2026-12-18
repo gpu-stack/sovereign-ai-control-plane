@@ -509,6 +509,70 @@ def test_plain_redis_saver_put_uses_pipeline_and_client_has_timeout_offline():
     assert spy.pipeline_calls >= 1
 
 
+def test_agent_missing_service_escalates_to_human_without_default_offline():
+    """No recognizable service must escalate to human rather than defaulting to payment-worker."""
+
+    def ambiguous_handler(kwargs: Dict[str, Any]) -> str:
+        return json.dumps(
+            {
+                "severity": "P2",
+                "service": "",
+                "planned_probes": ["check_pod_health"],
+                "needs_more_probes": False,
+            }
+        )
+
+    graph = build_triage_graph(
+        client=_FakeOpenAIClient(ambiguous_handler, api_key="sk-fake-sre"),
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
+    )
+    cfg = {"configurable": {"thread_id": "missing-svc-1"}}
+    result = graph.invoke(
+        {"incident_alert": "Elevated tail latency observed across production cluster."},
+        config=cfg,
+    )
+
+    assert result["service"] == ""
+    assert result["needs_human_escalation"] is True
+    assert result["proposed_action"] == "none"
+    assert result["remediation_executed"] is False
+    assert "ESCALATED_TO_HUMAN" in result["remediation_status"]
+    assert RCA_MODEL not in result["models_called"]
+    assert graph.get_state(cfg).next == ()
+
+
+def test_agent_unparseable_rca_proposes_none_offline():
+    """Unparseable or unknown RCA output must set proposed_action='none' (no mutating fallback)."""
+
+    def bad_rca_handler(kwargs: Dict[str, Any]) -> str:
+        if kwargs["model"] == TRIAGE_MODEL:
+            return json.dumps(
+                {
+                    "severity": "P1",
+                    "service": "payment-worker",
+                    "planned_probes": ["check_pod_health"],
+                    "needs_more_probes": False,
+                }
+            )
+        return "I could not parse the logs into JSON; please check manually."
+
+    graph = build_triage_graph(
+        client=_FakeOpenAIClient(bad_rca_handler, api_key="sk-fake-sre"),
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+        use_in_memory_redis=True,
+    )
+    cfg = {"configurable": {"thread_id": "unparseable-rca-1"}}
+    result = graph.invoke(
+        {"incident_alert": "P1: payment-worker error spike"},
+        config=cfg,
+    )
+
+    assert result["proposed_action"] == "none"
+    assert result["remediation_executed"] is False
+    assert graph.get_state(cfg).next == ()
+
+
 def test_agent_end_to_end_live_gateway_and_hitl_approval():
     """End-to-end P1 incident through LiteLLM gateway -> real Redis -> HITL approval -> Langfuse trace."""
     if not KEYS_FILE.exists():

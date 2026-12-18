@@ -48,6 +48,7 @@ class AgentState(TypedDict, total=False):
     team: str
     service: str
     namespace: str
+    needs_human_escalation: bool
     severity: str
     planned_probes: List[str]
     needs_more_probes: bool
@@ -237,9 +238,9 @@ def _extract_json_object(raw_text: str) -> Dict[str, Any]:
     return json.loads(text)
 
 
-def _infer_service_name(alert: str) -> str:
+def _infer_service_name(alert: str) -> Optional[str]:
     match = re.search(r"\b([a-z0-9-]+-(?:worker|api|service|gateway|db))\b", alert, re.IGNORECASE)
-    return match.group(1).lower() if match else "payment-worker"
+    return match.group(1).lower() if match else None
 
 
 def build_triage_graph(
@@ -340,10 +341,16 @@ def build_triage_graph(
         if severity not in {"P1", "P2", "P3", "P4"}:
             severity = "P1"
 
-        service = str(state.get("service") or parsed.get("service") or _infer_service_name(alert)).strip()
+        raw_service = state.get("service")
+        if not raw_service:
+            raw_service = parsed.get("service") or _infer_service_name(alert) or ""
+        service = str(raw_service).strip()
+        needs_human_escalation = not bool(service)
         requested = parsed.get("planned_probes") or list(READ_ONLY_TOOLS.keys())
-        planned_probes = [p for p in requested if p in READ_ONLY_TOOLS] or list(READ_ONLY_TOOLS.keys())
-        needs_more_probes = bool(parsed.get("needs_more_probes", False))
+        planned_probes = [] if needs_human_escalation else (
+            [p for p in requested if p in READ_ONLY_TOOLS] or list(READ_ONLY_TOOLS.keys())
+        )
+        needs_more_probes = False if needs_human_escalation else bool(parsed.get("needs_more_probes", False))
 
         alert_source = state.get("alert_source", "alertmanager")
         fingerprint = state.get("fingerprint") or idemp.build_fingerprint(alert, service)
@@ -363,6 +370,7 @@ def build_triage_graph(
             "namespace": namespace,
             "severity": severity,
             "service": service,
+            "needs_human_escalation": needs_human_escalation,
             "alert_source": alert_source,
             "fingerprint": fingerprint,
             "time_window": time_window,
@@ -379,7 +387,7 @@ def build_triage_graph(
     def run_probes(state: AgentState) -> Dict[str, Any]:
         step = state.get("step_count", 0) + 1
         team = bound_team
-        service = state.get("service") or _infer_service_name(state["incident_alert"])
+        service = str(state.get("service") or _infer_service_name(state["incident_alert"]) or "").strip()
         namespace = state.get("namespace", DEFAULT_NAMESPACE)
         results = dict(state.get("probe_results") or {})
         denials = list(state.get("policy_denials") or [])
@@ -436,7 +444,7 @@ def build_triage_graph(
         )
         user_prompt = (
             f"Severity: {state.get('severity', 'P1')}\n"
-            f"Service: {state.get('service', 'payment-worker')}\n"
+            f"Service: {state.get('service', '')}\n"
             f"Alert: {state['incident_alert']}\n"
             f"Diagnostic Probes: {json.dumps(state.get('probe_results', {}))}"
         )
@@ -458,15 +466,19 @@ def build_triage_graph(
         try:
             parsed = _extract_json_object(raw_content)
         except Exception:
-            parsed = {}
+            parsed = None
 
-        rca_summary = str(
-            parsed.get("rca_summary")
-            or f"Correlated OOMKilled pods with DB/Redis saturation on {state.get('service', 'payment-worker')}."
-        )
-        proposed_action = str(parsed.get("proposed_action") or "restart_deployment").strip().lower()
-        if proposed_action not in MUTATING_ACTIONS and proposed_action != "none":
-            proposed_action = "restart_deployment"
+        if not isinstance(parsed, dict) or not parsed:
+            rca_summary = "RCA response unparseable; escalating without automated remediation."
+            proposed_action = "none"
+        else:
+            rca_summary = str(
+                parsed.get("rca_summary")
+                or f"Correlated diagnostic probes for {state.get('service', '')}."
+            )
+            proposed_action = str(parsed.get("proposed_action") or "none").strip().lower()
+            if proposed_action not in MUTATING_ACTIONS:
+                proposed_action = "none"
 
         return {
             "step_count": step,
@@ -474,6 +486,15 @@ def build_triage_graph(
             "proposed_action": proposed_action,
             "models_called": models_called,
             "remediation_executed": False,
+        }
+
+    def escalate_to_human(state: AgentState) -> Dict[str, Any]:
+        return {
+            "needs_human_escalation": True,
+            "remediation_executed": False,
+            "proposed_action": "none",
+            "remediation_status": "ESCALATED_TO_HUMAN: no recognizable service in alert",
+            "rca_summary": "No recognizable service identified; escalated for human triage.",
         }
 
     def halt_on_loop_cap(state: AgentState) -> Dict[str, Any]:
@@ -570,7 +591,9 @@ def build_triage_graph(
         )
         return {"final_summary": summary}
 
-    def route_after_plan(state: AgentState) -> Literal["halt_on_loop_cap", "run_probes"]:
+    def route_after_plan(state: AgentState) -> Literal["escalate_to_human", "halt_on_loop_cap", "run_probes"]:
+        if state.get("needs_human_escalation"):
+            return "escalate_to_human"
         limit = state.get("max_steps", max_steps)
         if state.get("step_count", 0) >= limit:
             return "halt_on_loop_cap"
@@ -594,6 +617,7 @@ def build_triage_graph(
     graph.add_node("classify_and_plan", classify_and_plan)
     graph.add_node("run_probes", run_probes)
     graph.add_node("synthesize_rca", synthesize_rca)
+    graph.add_node("escalate_to_human", escalate_to_human)
     graph.add_node("halt_on_loop_cap", halt_on_loop_cap)
     graph.add_node("execute_remediation", execute_remediation)
     graph.add_node("final_summary", final_summary)
@@ -602,7 +626,11 @@ def build_triage_graph(
     graph.add_conditional_edges(
         "classify_and_plan",
         route_after_plan,
-        {"halt_on_loop_cap": "halt_on_loop_cap", "run_probes": "run_probes"},
+        {
+            "escalate_to_human": "escalate_to_human",
+            "halt_on_loop_cap": "halt_on_loop_cap",
+            "run_probes": "run_probes",
+        },
     )
     graph.add_conditional_edges(
         "run_probes",
@@ -618,6 +646,7 @@ def build_triage_graph(
         route_after_rca,
         {"execute_remediation": "execute_remediation", "final_summary": "final_summary"},
     )
+    graph.add_edge("escalate_to_human", "final_summary")
     graph.add_edge("halt_on_loop_cap", "final_summary")
     graph.add_edge("execute_remediation", "final_summary")
     graph.add_edge("final_summary", END)
