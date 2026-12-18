@@ -6,7 +6,7 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, TypedDict
 from urllib.parse import urlparse
 
 from langchain_core.runnables import RunnableConfig
@@ -27,7 +27,6 @@ KEYS_FILE = Path("gateway/.issued_keys.json")
 TRIAGE_MODEL = "triage-small"
 RCA_MODEL = "worker-large"
 DEFAULT_MAX_STEPS = 5
-DEFAULT_TEAM = "team-sre-prod"
 DEFAULT_NAMESPACE = "prod-core"
 
 LANGFUSE_TRACE_METADATA: Dict[str, Any] = {
@@ -144,7 +143,7 @@ def validate_gateway_url(base_url: str) -> str:
     return base_url
 
 
-def load_team_key(team: str = DEFAULT_TEAM, keys_path: Path = KEYS_FILE) -> str:
+def load_team_key(team: str, keys_path: Path = KEYS_FILE) -> str:
     if not keys_path.exists():
         raise FileNotFoundError(f"Virtual keys file missing at {keys_path}; run gateway/setup_governance.py")
     keys = json.loads(keys_path.read_text())
@@ -155,19 +154,38 @@ def load_team_key(team: str = DEFAULT_TEAM, keys_path: Path = KEYS_FILE) -> str:
 
 
 def load_team_sre_key(keys_path: Path = KEYS_FILE) -> str:
-    return load_team_key(DEFAULT_TEAM, keys_path=keys_path)
+    return load_team_key("team-sre-prod", keys_path=keys_path)
 
 
 def build_gateway_client(
     base_url: str = DEFAULT_GATEWAY_URL,
     api_key: Optional[str] = None,
     keys_path: Path = KEYS_FILE,
-    team: str = DEFAULT_TEAM,
+    team: str = "team-sre-prod",
 ) -> OpenAI:
     validated_url = validate_gateway_url(base_url)
     token = api_key or load_team_key(team=team, keys_path=keys_path)
     # Disable hidden SDK retries so gateway 429/5xx are governed by our explicit backoff+jitter loop.
     return OpenAI(base_url=validated_url, api_key=token, max_retries=0)
+
+
+def resolve_team_for_client(
+    client: Any,
+    *,
+    keys_path: Path = KEYS_FILE,
+    key_team_map: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve the authorized team strictly from the client's virtual key; empty means deny."""
+    api_key = getattr(client, "api_key", None)
+    if not isinstance(api_key, str) or not api_key:
+        return ""
+    if key_team_map is not None:
+        return str(key_team_map.get(api_key, ""))
+    if keys_path.exists():
+        keys = json.loads(keys_path.read_text())
+        reverse = {str(token): str(alias) for alias, token in keys.items()}
+        return reverse.get(api_key, "")
+    return ""
 
 
 def _is_transient_gateway_error(exc: Exception) -> bool:
@@ -225,6 +243,8 @@ def _infer_service_name(alert: str) -> str:
 def build_triage_graph(
     client: Optional[Any] = None,
     *,
+    keys_path: Path = KEYS_FILE,
+    key_team_map: Optional[Mapping[str, str]] = None,
     checkpointer: Optional[Any] = None,
     redis_client: Optional[Any] = None,
     checkpoint_ttl_seconds: int = 3600,
@@ -242,6 +262,7 @@ def build_triage_graph(
 ):
     """Build and compile the hardened, bounded LangGraph incident-triage state machine."""
     llm = client or build_gateway_client()
+    bound_team = resolve_team_for_client(llm, keys_path=keys_path, key_team_map=key_team_map)
     shared_redis = redis_client if redis_client is not None else TTLMemoryRedis()
     saver = checkpointer if checkpointer is not None else PlainRedisSaver(
         shared_redis, ttl_seconds=checkpoint_ttl_seconds
@@ -271,7 +292,7 @@ def build_triage_graph(
     def classify_and_plan(state: AgentState) -> Dict[str, Any]:
         step = state.get("step_count", 0) + 1
         alert = state["incident_alert"]
-        team = state.get("team", DEFAULT_TEAM)
+        team = bound_team
         namespace = state.get("namespace", DEFAULT_NAMESPACE)
         prior_probes = state.get("probe_results") or {}
         models_called = list(state.get("models_called") or [])
@@ -349,7 +370,7 @@ def build_triage_graph(
 
     def run_probes(state: AgentState) -> Dict[str, Any]:
         step = state.get("step_count", 0) + 1
-        team = state.get("team", DEFAULT_TEAM)
+        team = bound_team
         service = state.get("service") or _infer_service_name(state["incident_alert"])
         namespace = state.get("namespace", DEFAULT_NAMESPACE)
         results = dict(state.get("probe_results") or {})
@@ -461,7 +482,7 @@ def build_triage_graph(
         action = state.get("proposed_action", "none")
         service = state.get("service", "unknown-service")
         namespace = state.get("namespace", DEFAULT_NAMESPACE)
-        team = state.get("team", DEFAULT_TEAM)
+        team = bound_team
         denials = list(state.get("policy_denials") or [])
 
         if state.get("approved") is not True:

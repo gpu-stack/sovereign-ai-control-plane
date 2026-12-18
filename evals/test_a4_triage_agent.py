@@ -46,7 +46,8 @@ class _FakeCompletions:
 
 
 class _FakeOpenAIClient:
-    def __init__(self, handler):
+    def __init__(self, handler, *, api_key: str = ""):
+        self.api_key = api_key
         self.chat = SimpleNamespace(completions=_FakeCompletions(handler))
 
 
@@ -85,8 +86,12 @@ def test_agent_step_cap_enforced_offline():
             }
         )
 
-    fake_client = _FakeOpenAIClient(runaway_handler)
-    graph = build_triage_graph(client=fake_client, max_steps=5)
+    fake_client = _FakeOpenAIClient(runaway_handler, api_key="sk-fake-sre")
+    graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+        max_steps=5,
+    )
     config = {"configurable": {"thread_id": "test-a4-loop-cap"}}
 
     result = graph.invoke(
@@ -126,8 +131,11 @@ def test_agent_hitl_interrupt_and_rejection_offline():
             }
         )
 
-    fake_client = _FakeOpenAIClient(deterministic_handler)
-    graph = build_triage_graph(client=fake_client)
+    fake_client = _FakeOpenAIClient(deterministic_handler, api_key="sk-fake-sre")
+    graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+    )
     config = {"configurable": {"thread_id": "test-a4-hitl-reject"}}
 
     paused = graph.invoke(
@@ -154,9 +162,10 @@ def test_agent_idempotency_duplicate_event_suppressed_offline():
     """Duplicate alert within TTL window must not execute a second remediation."""
     now = [1000.0]
     redis_mem = TTLMemoryRedis(clock=lambda: now[0])
-    fake_client = _FakeOpenAIClient(_happy_path_handler)
+    fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sre")
     graph = build_triage_graph(
         client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
         redis_client=redis_mem,
         idempotency_ttl_seconds=300,
     )
@@ -251,7 +260,8 @@ def test_agent_backoff_jitter_seedable_offline():
 
     graph_delays: List[float] = []
     graph = build_triage_graph(
-        client=_FakeOpenAIClient(flaky_graph_handler),
+        client=_FakeOpenAIClient(flaky_graph_handler, api_key="sk-fake-sre"),
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
         max_retries=3,
         base_retry_delay=0.2,
         rng=random.Random(99),
@@ -268,14 +278,17 @@ def test_agent_backoff_jitter_seedable_offline():
 def test_agent_per_tool_auth_denial_traced_offline():
     """Denied probe and mutation calls must return structured error and emit Langfuse denial trace."""
     captured_traces: List[Dict[str, Any]] = []
-    fake_client = _FakeOpenAIClient(_happy_path_handler)
-    graph = build_triage_graph(client=fake_client, trace_sink=captured_traces.append)
+    fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sandbox")
+    graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sandbox": "team-sandbox-tight"},
+        trace_sink=captured_traces.append,
+    )
     cfg = {"configurable": {"thread_id": "policy-deny-1"}}
 
     paused = graph.invoke(
         {
             "incident_alert": "P1: payment-worker alert in sandbox",
-            "team": "team-sandbox-tight",
             "namespace": "sandbox",
         },
         config=cfg,
@@ -321,7 +334,8 @@ def test_agent_tool_argument_validation_offline():
         return json.dumps({"rca_summary": "Bad input", "proposed_action": "restart_deployment"})
 
     graph = build_triage_graph(
-        client=_FakeOpenAIClient(injected_service_handler),
+        client=_FakeOpenAIClient(injected_service_handler, api_key="sk-fake-sre"),
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
         trace_sink=captured_traces.append,
     )
     cfg = {"configurable": {"thread_id": "arg-validation-1"}}
@@ -342,11 +356,12 @@ def test_agent_durable_redis_state_and_ttl_offline():
     """PlainRedisSaver must resume across graph rebuilds and expire checkpoints after TTL."""
     now = [5000.0]
     redis_mem = TTLMemoryRedis(clock=lambda: now[0])
-    fake_client = _FakeOpenAIClient(_happy_path_handler)
 
     # 1. Pause on graph instance 1
+    fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sre")
     graph_1 = build_triage_graph(
         client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
         redis_client=redis_mem,
         checkpoint_ttl_seconds=120,
     )
@@ -359,6 +374,7 @@ def test_agent_durable_redis_state_and_ttl_offline():
     # 2. Rebuild brand-new graph instance sharing only Redis (simulates process restart)
     graph_2 = build_triage_graph(
         client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
         redis_client=redis_mem,
         checkpoint_ttl_seconds=120,
     )
@@ -379,6 +395,62 @@ def test_agent_durable_redis_state_and_ttl_offline():
     assert graph_2.get_state(cfg_2).next == ("execute_remediation",)
     now[0] += 121.0
     assert graph_2.get_state(cfg_2).values == {}
+
+
+def test_agent_team_bound_from_key_and_ignores_state_override_offline():
+    """Team must bind from the client virtual key at graph construction and ignore state['team']."""
+    captured_traces: List[Dict[str, Any]] = []
+    fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sandbox")
+    graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sandbox": "team-sandbox-tight"},
+        trace_sink=captured_traces.append,
+    )
+    cfg = {"configurable": {"thread_id": "team-bind-override"}}
+
+    paused = graph.invoke(
+        {
+            "incident_alert": "P1: payment-worker alert",
+            "team": "team-sre-prod",  # Client attempts privilege escalation via state
+            "namespace": "sandbox",
+        },
+        config=cfg,
+    )
+    assert paused["team"] == "team-sandbox-tight"
+    assert paused["probe_results"]["fetch_service_logs"]["error"] == "TOOL_ACCESS_DENIED"
+
+    graph.update_state(cfg, {"approved": True})
+    final = graph.invoke(None, config=cfg)
+    assert final["remediation_executed"] is False
+    assert "TOOL_ACCESS_DENIED" in final["remediation_status"]
+
+
+def test_agent_unknown_or_missing_team_key_denies_all_offline():
+    """No DEFAULT_TEAM fallback: unknown or missing client key must deny every tool and mutation."""
+    captured_traces: List[Dict[str, Any]] = []
+    fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-unrecognized")
+    graph = build_triage_graph(
+        client=fake_client,
+        key_team_map={"sk-fake-sre": "team-sre-prod"},
+        trace_sink=captured_traces.append,
+    )
+    cfg = {"configurable": {"thread_id": "team-unknown-deny"}}
+
+    paused = graph.invoke(
+        {
+            "incident_alert": "P1: payment-worker alert",
+            "team": "team-sre-prod",  # Must be ignored
+        },
+        config=cfg,
+    )
+    assert not paused["team"]
+    assert paused["probe_results"]["check_pod_health"]["error"] == "TOOL_ACCESS_DENIED"
+
+    graph.update_state(cfg, {"approved": True})
+    final = graph.invoke(None, config=cfg)
+    assert final["remediation_executed"] is False
+    assert "TOOL_ACCESS_DENIED" in final["remediation_status"]
+    assert len(captured_traces) == 4
 
 
 def test_agent_end_to_end_live_gateway_and_hitl_approval():
