@@ -21,8 +21,9 @@ Measured on an Apple M2 MacBook Air (8.0 GB RAM, macOS-15.6-arm64) running the f
 | Guardrails | **9/9** injection, PII and secret payloads blocked; **0/5** false positives on operational logs (including 12-digit trace IDs) | [evals/test_a2_guardrails.py](evals/test_a2_guardrails.py) |
 | Caching | Repeat-request speedup of about **14x-28x**; a spoofed `user` field cannot read another tenant's cache | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
 | Routing | About **41-42% lower cost proxy** routing routine alerts to `triage-small` and complex RCAs to `worker-large` (12 prompts; quality not yet scored) | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
-| Agent safety | Loop ceiling of 5 steps and a human approval gate before any mutating action | [evals/test_a4_triage_agent.py](evals/test_a4_triage_agent.py) |
-| Offline test suite | 21 tests run with no Docker and no LLM calls in under 2 seconds | `make test-unit` |
+| Agent safety | Loop ceiling of 5 steps, single-use Redis CAS approval tokens and a human approval gate before any mutating action | [evals/test_a4_triage_agent.py](evals/test_a4_triage_agent.py), [evals/test_a5_failure_modes.py](evals/test_a5_failure_modes.py) |
+| Failure modes | **8 of 8** scenarios verified with mitigations and Langfuse/metric detection signals | [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md) |
+| Offline test suite | **31 offline tests** (21 unit/agent via `make test-unit` + 10 offline failure-mode tests) run with no Docker and no LLM calls in under 2 seconds | `make test-unit`, `pytest -m "not live" evals/test_a5_failure_modes.py` |
 
 ---
 
@@ -34,7 +35,7 @@ A control plane separates policy, identity, routing and observability from the d
 | :--- | :--- | :--- |
 | **Control plane** | Authentication, team virtual keys, model RBAC, USD budgets, RPM/TPM admission control, guardrails, tenant-isolated caching, fallback routing, audit telemetry | LiteLLM Proxy plus custom hooks ([sovereign_guardrail.py](gateway/sovereign_guardrail.py), [security_redactor.py](gateway/security_redactor.py), [langfuse_v2_callback.py](gateway/langfuse_v2_callback.py)), backed by PostgreSQL and Redis |
 | **Inference plane** | Stateless token generation behind logical tier aliases (`triage-small`, `worker-large`) | Hosted NVIDIA NIM today; on-prem vLLM planned (Storyline B) |
-| **Agent plane** | Bounded multi-step reasoning with a hard loop ceiling, team policy, idempotency and human approval before state changes | [agents/triage_agent.py](agents/triage_agent.py): LangGraph with `PlainRedisSaver` (TTL), `SET NX EX` idempotency, [tool_policy.yaml](agents/tool_policy.yaml), and `interrupt_before` |
+| **Agent plane** | Bounded multi-step reasoning with a hard loop ceiling, team policy, idempotency, single-use CAS tokens and human approval before state changes | [agents/triage_agent.py](agents/triage_agent.py): LangGraph with `PlainRedisSaver` (TTL), `SET NX EX` idempotency, `ApprovalTokenStore` CAS, [tool_policy.yaml](agents/tool_policy.yaml), and `interrupt_before` |
 
 Because applications only use logical aliases, a model retirement or provider change is a gateway config change. When NVIDIA retired `meta/llama-3.3-70b-instruct` (`HTTP 410 Gone`), moving `worker-large` to a different model needed no change to agent or client code ([build log finding #7](docs/BUILD_LOG.md)).
 
@@ -104,9 +105,11 @@ Local UIs, bound to `127.0.0.1` only: LiteLLM `:4000`, Langfuse `:3000`, pgAdmin
 ### Run the tests
 
 ```bash
-make test-unit              # offline, no Docker or LLM calls, about 1 second
-make test-live              # live governance, guardrail, cache/routing and agent tests (needs the stack up)
-make stress                 # thundering-herd burst and saturation profile
+make test-unit                                                              # 21 offline unit/agent tests (< 1s, no Docker/LLM)
+.venv/bin/python -m pytest -v evals/test_a5_failure_modes.py -m "not live"  # 10 offline failure-mode tests (< 1s, no Docker/LLM)
+make test-failure-modes                                                     # all 11 A5 tests (10 offline + 1 live outage fallback)
+make test-live                                                              # live governance, guardrail, cache/routing and agent tests
+make stress                                                                 # thundering-herd burst and saturation profile
 ```
 
 The free hosted tier is rate limited, so the live suite takes a few minutes and consumes a small number of requests.
@@ -115,16 +118,18 @@ The free hosted tier is rate limited, so the live suite takes a few minutes and 
 
 ## Failure modes covered
 
+See [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md) for the full **8 of 8** failure-mode matrix linking each scenario to its mitigation, detection signal, and fail-first regression test.
+
 | Failure mode | Control | Evidence |
 | :--- | :--- | :--- |
-| Vendor lock-in and sudden model retirement | Logical aliases with fallback `worker-large -> triage-small` ([litellm_config.yaml](gateway/litellm_config.yaml)) | Build log #7 |
+| Vendor lock-in, model retirement and provider outages | Logical aliases with fallbacks (`worker-large -> triage-small`, `outage-probe -> mock-echo` in [litellm_config.yaml](gateway/litellm_config.yaml)) | Build log #7, [A5 tests](evals/test_a5_failure_modes.py) |
 | Reasoning models returning empty `content` on small token budgets | Gateway injects `enable_thinking: false` per alias | Build log #1 |
 | Retry storms and thundering herds | Per-key `rpm_limit`, `tpm_limit`, `max_parallel_requests` via Redis; excess load shed with `429` | [stress test](evals/stress_thundering_herd.py), [A1 tests](evals/test_a1_governance.py) |
 | Unbounded spend and unauthorized model access | Virtual keys with model allowlists and hard USD budgets (`422 budget_exceeded`) | [A1 tests](evals/test_a1_governance.py) |
 | Prompt injection, PII and secret leakage | Pre-call scan of text, multipart content, `tool_calls` and `prompt`/`input`; post-call redaction of responses | [A2 eval](evals/test_a2_guardrails.py), [unit tests](evals/test_unit_guardrail.py) |
 | Cross-tenant cache bleed and PII in traces | Tenant bound server-side from the authenticated key; redaction before Langfuse ingestion | [A3 tests](evals/test_a3_cache_and_routing.py), build log #6 |
 | Observability stalling live inference | Bounded `asyncio.Queue` drained by a background worker; a hung Langfuse adds no caller latency | [unit tests](evals/test_unit_langfuse_logger.py) |
-| Runaway agents and unsafe mutations | `max_steps = 5` graceful halt; human approval before `execute_remediation` | [A4 tests](evals/test_a4_triage_agent.py) |
+| Runaway agents, duplicate alerts, crafted tool args, state bloat and approval races | `max_steps = 5` halt, `SET NX EX` idempotency, strict Pydantic arg schemas, `PlainRedisSaver` TTL eviction, `ApprovalTokenStore` single-use Redis CAS and `interrupt_before` | [A4 tests](evals/test_a4_triage_agent.py), [A5 tests](evals/test_a5_failure_modes.py), [FAILURE_MODES.md](docs/FAILURE_MODES.md) |
 
 ---
 
@@ -138,9 +143,9 @@ This repository implements Storyline A of a two-part project plan. Storyline B a
 | A1 | Gateway governance: virtual keys, budgets, rate limits | Done |
 | A2 | Guardrails (pre and post call) | Done; larger evaluation set planned |
 | A3 | Tiered routing and tenant-isolated exact-match cache | Done; quality scoring planned |
-| A4 | Bounded LangGraph triage agent with human approval | Done (`PlainRedisSaver` with TTL, `SET NX EX` idempotency, backoff+jitter retry, `tool_policy.yaml`, strict Pydantic arg schemas, and `interrupt_before`) |
-| A5 | Failure-mode suite (8 scenarios, each with test, mitigation, detection) | In progress. Covered: thundering herd, input injection and PII, runaway loop. Remaining: duplicate-event idempotency, tool-argument injection, state eviction, provider-outage fallback, approval race |
-| A6 | Evaluation harness and CI regression gate | In progress. CI runs the offline suite; threshold-based quality gate planned |
+| A4 | Bounded LangGraph triage agent with human approval | Done (`PlainRedisSaver` with TTL, `SET NX EX` idempotency, backoff+jitter retry, `tool_policy.yaml`, strict Pydantic arg schemas, and `interrupt_before`; see [AUDIT_A4.md](docs/AUDIT_A4.md)) |
+| A5 | Failure-mode suite (8 scenarios, each with test, mitigation, detection) | Done (**8 of 8** scenarios covered — see [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md) and [evals/test_a5_failure_modes.py](evals/test_a5_failure_modes.py)) |
+| A6 | Evaluation harness and CI regression gate | In progress. CI runs all 31 offline tests (21 unit/agent + 10 failure-mode); threshold-based quality gate planned |
 | A7 | Packaging: README, diagrams, results report, demo script | In progress |
 | B0-B7 | On-prem A40 audit, vLLM baseline, benchmark matrix, cost per million tokens, sizing calculator, optional rented-GPU run, fine-tune to serve pipeline, NIM comparison | Planned (`bench/`) |
 | I1-I3 | Register on-prem backend in the gateway, hybrid demo, unified write-up | Planned |
@@ -178,14 +183,15 @@ Note: [docs/BUILD_LOG.md](docs/BUILD_LOG.md) labels the Langfuse observability w
 
 ```text
 sovereign-ai-control-plane/
-├── Makefile                          # setup, up, smoke, governance, test-unit, test-live, stress
+├── Makefile                          # setup, up, smoke, governance, test-unit, test-live, test-failure-modes, stress, lint
 ├── docker-compose.yml                # Postgres, Redis, Langfuse v2, LiteLLM, pgAdmin, RedisInsight (image digests pinned)
 ├── .env.example                      # required secrets template
 ├── requirements.txt                  # pinned Python dependencies
-├── .github/workflows/ci.yml          # lint, offline tests, compose config check
+├── .github/workflows/ci.yml          # lint, 31 offline tests (unit + failure-mode), compose config check
 ├── docs/
 │   ├── AUDIT_A4.md                   # Workstream A4 security/reliability audit and remediation record
 │   ├── BUILD_LOG.md                  # dated findings, measurements and "what surprised me" notes
+│   ├── FAILURE_MODES.md              # 8/8 failure-mode matrix, detection signals and offline test scope
 │   ├── adr/
 │   │   ├── 001-gateway-and-provider-abstraction.md
 │   │   └── 002-agent-state.md        # plain-Redis TTL checkpointer vs Redis Stack modules
@@ -201,7 +207,7 @@ sovereign-ai-control-plane/
 │   └── smoke_test.py                 # readiness check for both model tiers
 ├── agents/
 │   ├── policies.py                   # YAML team authorization + strict Pydantic arg schemas
-│   ├── redis_store.py                # SET NX EX idempotency store + PlainRedisSaver (TTL)
+│   ├── redis_store.py                # SET NX EX idempotency, ApprovalTokenStore (CAS) + PlainRedisSaver (TTL)
 │   ├── tool_policy.yaml              # per-team allowed probes, mutations, namespaces, services
 │   └── triage_agent.py               # bounded LangGraph SRE triage agent (key-bound team, backoff+jitter)
 └── evals/
@@ -211,10 +217,14 @@ sovereign-ai-control-plane/
     ├── test_a2_guardrails.py         # live guardrail catch and false-positive eval
     ├── test_a3_cache_and_routing.py  # live cache, isolation and routing tests
     ├── test_a4_triage_agent.py       # 13 offline hardening/safety tests + 1 live end-to-end
+    ├── test_a5_failure_modes.py      # 10 offline failure-mode tests + 1 live outage-fallback test
     └── stress_thundering_herd.py     # burst admission and saturation profile (--json-out)
 ```
 
 ## Further reading
 
 - [docs/BUILD_LOG.md](docs/BUILD_LOG.md): chronological findings with measurements
+- [docs/AUDIT_A4.md](docs/AUDIT_A4.md): Workstream A4 security/reliability audit and remediation record
+- [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md): 8/8 failure-mode coverage matrix, mitigations and detection signals
 - [docs/adr/001-gateway-and-provider-abstraction.md](docs/adr/001-gateway-and-provider-abstraction.md): why a central gateway, with evidence and trade-offs
+- [docs/adr/002-agent-state.md](docs/adr/002-agent-state.md): plain-Redis TTL checkpointing (`PlainRedisSaver`) vs Redis Stack modules
