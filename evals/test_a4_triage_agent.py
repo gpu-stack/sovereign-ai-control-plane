@@ -272,10 +272,14 @@ def test_agent_backoff_jitter_seedable_offline():
 
     d1 = run_seeded(12345)
     d2 = run_seeded(12345)
+    d3 = run_seeded(54321)
     assert d1 == d2
+    assert d1 != d3
     assert len(d1) == 2
-    assert 0.10 <= d1[0] <= 0.20
-    assert 0.20 <= d1[1] <= 0.40
+    assert 0.10 <= d1[0] < 0.20
+    assert 0.20 <= d1[1] < 0.40
+    assert 0.10 <= d3[0] < 0.20
+    assert 0.20 <= d3[1] < 0.40
 
     # Non-transient guardrail block (400) must fail fast with zero retries
     non_transient_delays: List[float] = []
