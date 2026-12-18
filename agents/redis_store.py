@@ -7,9 +7,10 @@ import hashlib
 import json
 import os
 import random
+import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -196,33 +197,55 @@ def build_redis_client(
     )
 
 
-class IdempotencyStore:
-    """Redis SET NX EX idempotency guard for incident alerts and remediations."""
+_VOLATILE_ALERT_TOKENS = (
+    re.compile(r"\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", re.IGNORECASE),
+    re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
+    re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"),
+    re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE),
+    re.compile(r"\b(?:ts|timestamp|event_id|request_id|trace_id)\s*=\s*[A-Za-z0-9_.:-]+\b", re.IGNORECASE),
+    re.compile(r"\b\d{10,13}\b"),
+)
 
-    def __init__(self, client: Any, *, window_seconds: int = 300, default_ttl_seconds: int = 600):
+
+class IdempotencyStore:
+    """Redis SET NX EX idempotency guard using structured fingerprints and TTL-from-first-claim."""
+
+    def __init__(self, client: Any, *, default_ttl_seconds: int = 600):
         self.client = client
-        self.window_seconds = window_seconds
         self.default_ttl_seconds = default_ttl_seconds
 
     @staticmethod
-    def build_fingerprint(incident_alert: str, service: str = "") -> str:
-        normalized = f"{service.strip().lower()}::{' '.join(incident_alert.split()).lower()}"
-        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    def normalize_alert_name(incident_alert: str) -> str:
+        cleaned = incident_alert
+        for pattern in _VOLATILE_ALERT_TOKENS:
+            cleaned = pattern.sub(" ", cleaned)
+        # Strip empty punctuation wrappers left after removing volatile tokens like "( )"
+        cleaned = re.sub(r"\(\s*\)|\[\s*\]", " ", cleaned)
+        return " ".join(cleaned.split()).lower()
 
-    def compute_time_window(self, now: Optional[float] = None) -> int:
-        ts = time.time() if now is None else now
-        return int(ts // self.window_seconds)
+    @staticmethod
+    def build_fingerprint(*, alert_name: str, service: str, namespace: str) -> str:
+        canonical = json.dumps(
+            [
+                alert_name.strip().lower(),
+                service.strip().lower(),
+                namespace.strip().lower(),
+            ],
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
     def derive_key(
         self,
         *,
+        team: str,
         alert_source: str,
         fingerprint: str,
-        time_window: Union[int, str],
     ) -> str:
+        safe_team = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in team.strip().lower())
         safe_source = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in alert_source.strip().lower())
         safe_fp = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in fingerprint.strip().lower())
-        return f"a4:idemp:{safe_source or 'unknown'}:{safe_fp}:{time_window}"
+        return f"a4:idemp:{safe_team or 'no-team'}:{safe_source or 'unknown'}:{safe_fp}"
 
     def claim(self, key: str, *, value: str = "claimed", ttl_seconds: Optional[int] = None) -> bool:
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds

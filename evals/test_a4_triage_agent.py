@@ -162,8 +162,8 @@ def test_agent_hitl_interrupt_and_rejection_offline():
 
 
 def test_agent_idempotency_duplicate_event_suppressed_offline():
-    """Duplicate alert within TTL window must not execute a second remediation."""
-    now = [1000.0]
+    """Structured fingerprint + team key + pre-interrupt check + TTL-from-first-claim boundary."""
+    now = [299.0]
     redis_mem = TTLMemoryRedis(clock=lambda: now[0])
     fake_client = _FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sre")
     graph = build_triage_graph(
@@ -173,34 +173,71 @@ def test_agent_idempotency_duplicate_event_suppressed_offline():
         idempotency_ttl_seconds=300,
     )
 
-    base_input = {
-        "incident_alert": "P1: payment-worker OOMKilled in prod-core",
-        "alert_source": "alertmanager",
-        "time_window": 42,
-    }
-
-    # First delivery -> executes remediation
+    # First delivery at t=299s -> pauses at HITL, approved -> claims key with EX=300 (expires at 599s)
     cfg_1 = {"configurable": {"thread_id": "idemp-run-1"}}
-    graph.invoke(base_input, config=cfg_1)
+    graph.invoke(
+        {
+            "incident_alert": "2026-12-18T09:04:59Z P1: payment-worker OOMKilled in prod-core (ts=1766048699)",
+            "alert_source": "alertmanager",
+            "namespace": "prod-core",
+        },
+        config=cfg_1,
+    )
     graph.update_state(cfg_1, {"approved": True})
     res_1 = graph.invoke(None, config=cfg_1)
     assert res_1["remediation_executed"] is True
     assert res_1["duplicate_suppressed"] is False
-    assert res_1["idempotency_key"].startswith("a4:idemp:alertmanager:")
+    assert res_1["idempotency_key"].startswith("a4:idemp:team-sre-prod:alertmanager:")
 
-    # Duplicate delivery in same window -> suppressed via Redis SET NX
+    # Boundary case + volatile timestamps: at t=301s (crosses 300s mark, 2s after first claim)
+    # with different timestamp in alert text -> must skip BEFORE approval interrupt
+    now[0] = 301.0
     cfg_2 = {"configurable": {"thread_id": "idemp-run-2"}}
-    graph.invoke(base_input, config=cfg_2)
-    graph.update_state(cfg_2, {"approved": True})
-    res_2 = graph.invoke(None, config=cfg_2)
+    res_2 = graph.invoke(
+        {
+            "incident_alert": "2026-12-18T09:05:01Z P1: payment-worker OOMKilled in prod-core (ts=1766048701)",
+            "alert_source": "alertmanager",
+            "namespace": "prod-core",
+        },
+        config=cfg_2,
+    )
+    assert res_2["idempotency_key"] == res_1["idempotency_key"]
+    assert graph.get_state(cfg_2).next == ()
     assert res_2["remediation_executed"] is False
     assert res_2["duplicate_suppressed"] is True
     assert "SKIPPED_DUPLICATE" in res_2["remediation_status"]
 
-    # After TTL expires -> new execution allowed
-    now[0] += 301.0
+    # Team isolation in key: another team derives a different idempotency key
+    other_graph = build_triage_graph(
+        client=_FakeOpenAIClient(_happy_path_handler, api_key="sk-fake-sandbox"),
+        key_team_map={"sk-fake-sandbox": "team-sandbox-tight"},
+        redis_client=redis_mem,
+        idempotency_ttl_seconds=300,
+    )
+    cfg_other = {"configurable": {"thread_id": "idemp-other-team"}}
+    other_paused = other_graph.invoke(
+        {
+            "incident_alert": "2026-12-18T09:05:01Z P1: payment-worker OOMKilled in prod-core (ts=1766048701)",
+            "alert_source": "alertmanager",
+            "namespace": "prod-core",
+        },
+        config=cfg_other,
+    )
+    assert other_paused["idempotency_key"] != res_1["idempotency_key"]
+    assert other_paused["idempotency_key"].startswith("a4:idemp:team-sandbox-tight:alertmanager:")
+
+    # After TTL expires from first claim (299 + 300 = 599 -> test at 600s) -> new execution allowed
+    now[0] = 600.0
     cfg_3 = {"configurable": {"thread_id": "idemp-run-3"}}
-    graph.invoke(base_input, config=cfg_3)
+    graph.invoke(
+        {
+            "incident_alert": "2026-12-18T09:10:00Z P1: payment-worker OOMKilled in prod-core (ts=1766049000)",
+            "alert_source": "alertmanager",
+            "namespace": "prod-core",
+        },
+        config=cfg_3,
+    )
+    assert graph.get_state(cfg_3).next == ("execute_remediation",)
     graph.update_state(cfg_3, {"approved": True})
     res_3 = graph.invoke(None, config=cfg_3)
     assert res_3["remediation_executed"] is True
@@ -395,7 +432,7 @@ def test_agent_durable_redis_state_and_ttl_offline():
     # 3. Verify TTL expiration evicts paused checkpoint state cleanly
     cfg_2 = {"configurable": {"thread_id": "durable-thread-2"}}
     graph_2.invoke(
-        {"incident_alert": "P1: payment-worker OOMKilled in prod-core"},
+        {"incident_alert": "P1: checkout-api OOMKilled in prod-core"},
         config=cfg_2,
     )
     assert graph_2.get_state(cfg_2).next == ("execute_remediation",)

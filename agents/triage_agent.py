@@ -40,9 +40,9 @@ MUTATING_ACTIONS = frozenset({"restart_deployment", "rollback_release", "scale_d
 
 class AgentState(TypedDict, total=False):
     incident_alert: str
+    alert_name: str
     alert_source: str
     fingerprint: str
-    time_window: int
     idempotency_key: str
     duplicate_suppressed: bool
     team: str
@@ -253,7 +253,6 @@ def build_triage_graph(
     use_in_memory_redis: bool = False,
     checkpoint_ttl_seconds: int = 3600,
     idempotency_store: Optional[IdempotencyStore] = None,
-    idempotency_window_seconds: int = 300,
     idempotency_ttl_seconds: int = 600,
     policy: Optional[ToolPolicy] = None,
     max_steps: int = DEFAULT_MAX_STEPS,
@@ -278,7 +277,6 @@ def build_triage_graph(
     )
     idemp = idempotency_store or IdempotencyStore(
         shared_redis,
-        window_seconds=idempotency_window_seconds,
         default_ttl_seconds=idempotency_ttl_seconds,
     )
     tool_policy = policy or ToolPolicy()
@@ -353,14 +351,16 @@ def build_triage_graph(
         needs_more_probes = False if needs_human_escalation else bool(parsed.get("needs_more_probes", False))
 
         alert_source = state.get("alert_source", "alertmanager")
-        fingerprint = state.get("fingerprint") or idemp.build_fingerprint(alert, service)
-        time_window = state.get("time_window")
-        if time_window is None:
-            time_window = idemp.compute_time_window()
+        alert_name = str(state.get("alert_name") or parsed.get("alert_name") or idemp.normalize_alert_name(alert)).strip()
+        fingerprint = state.get("fingerprint") or idemp.build_fingerprint(
+            alert_name=alert_name,
+            service=service,
+            namespace=namespace,
+        )
         idemp_key = state.get("idempotency_key") or idemp.derive_key(
+            team=team,
             alert_source=alert_source,
             fingerprint=fingerprint,
-            time_window=time_window,
         )
 
         return {
@@ -371,9 +371,9 @@ def build_triage_graph(
             "severity": severity,
             "service": service,
             "needs_human_escalation": needs_human_escalation,
+            "alert_name": alert_name,
             "alert_source": alert_source,
             "fingerprint": fingerprint,
-            "time_window": time_window,
             "idempotency_key": idemp_key,
             "duplicate_suppressed": state.get("duplicate_suppressed", False),
             "planned_probes": planned_probes,
@@ -507,6 +507,15 @@ def build_triage_graph(
             or f"Execution halted at hard step ceiling (step_count={state.get('step_count')}).",
         }
 
+    def skip_duplicate(state: AgentState) -> Dict[str, Any]:
+        idemp_key = state.get("idempotency_key", "")
+        return {
+            "idempotency_key": idemp_key,
+            "remediation_executed": False,
+            "duplicate_suppressed": True,
+            "remediation_status": f"SKIPPED_DUPLICATE: remediation already claimed for {idemp_key}",
+        }
+
     def execute_remediation(state: AgentState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         action = state.get("proposed_action", "none")
         service = state.get("service", "unknown-service")
@@ -555,10 +564,16 @@ def build_triage_graph(
                 "remediation_status": f"TOOL_ACCESS_DENIED: {denial['reason']}",
             }
 
+        alert_name = state.get("alert_name") or idemp.normalize_alert_name(state["incident_alert"])
         idemp_key = state.get("idempotency_key") or idemp.derive_key(
+            team=team,
             alert_source=state.get("alert_source", "alertmanager"),
-            fingerprint=state.get("fingerprint") or idemp.build_fingerprint(state["incident_alert"], rem_args.service),
-            time_window=state.get("time_window") if state.get("time_window") is not None else idemp.compute_time_window(),
+            fingerprint=state.get("fingerprint")
+            or idemp.build_fingerprint(
+                alert_name=alert_name,
+                service=rem_args.service,
+                namespace=rem_args.namespace,
+            ),
         )
         thread_id = ""
         if isinstance(config, dict):
@@ -607,11 +622,14 @@ def build_triage_graph(
             return "classify_and_plan"
         return "synthesize_rca"
 
-    def route_after_rca(state: AgentState) -> Literal["execute_remediation", "final_summary"]:
+    def route_after_rca(state: AgentState) -> Literal["skip_duplicate", "execute_remediation", "final_summary"]:
         action = state.get("proposed_action", "none")
-        if action in MUTATING_ACTIONS:
-            return "execute_remediation"
-        return "final_summary"
+        if action not in MUTATING_ACTIONS:
+            return "final_summary"
+        idemp_key = state.get("idempotency_key")
+        if idemp_key and idemp.is_claimed(idemp_key):
+            return "skip_duplicate"
+        return "execute_remediation"
 
     graph = StateGraph(AgentState)
     graph.add_node("classify_and_plan", classify_and_plan)
@@ -619,6 +637,7 @@ def build_triage_graph(
     graph.add_node("synthesize_rca", synthesize_rca)
     graph.add_node("escalate_to_human", escalate_to_human)
     graph.add_node("halt_on_loop_cap", halt_on_loop_cap)
+    graph.add_node("skip_duplicate", skip_duplicate)
     graph.add_node("execute_remediation", execute_remediation)
     graph.add_node("final_summary", final_summary)
 
@@ -644,10 +663,15 @@ def build_triage_graph(
     graph.add_conditional_edges(
         "synthesize_rca",
         route_after_rca,
-        {"execute_remediation": "execute_remediation", "final_summary": "final_summary"},
+        {
+            "skip_duplicate": "skip_duplicate",
+            "execute_remediation": "execute_remediation",
+            "final_summary": "final_summary",
+        },
     )
     graph.add_edge("escalate_to_human", "final_summary")
     graph.add_edge("halt_on_loop_cap", "final_summary")
+    graph.add_edge("skip_duplicate", "final_summary")
     graph.add_edge("execute_remediation", "final_summary")
     graph.add_edge("final_summary", END)
 
