@@ -18,9 +18,16 @@ from agents.policies import (
     ProbeArgs,
     RemediationArgs,
     ToolPolicy,
+    emit_agent_audit_trace,
     emit_policy_denial_trace,
 )
-from agents.redis_store import IdempotencyStore, PlainRedisSaver, TTLMemoryRedis, build_redis_client
+from agents.redis_store import (
+    ApprovalTokenStore,
+    IdempotencyStore,
+    PlainRedisSaver,
+    TTLMemoryRedis,
+    build_redis_client,
+)
 
 DEFAULT_GATEWAY_URL = os.getenv("LITELLM_GATEWAY_URL", "http://localhost:4000/v1")
 DEFAULT_GATEWAY_TIMEOUT = 30.0
@@ -57,6 +64,9 @@ class AgentState(TypedDict, total=False):
     rca_summary: str
     proposed_action: str
     approved: Optional[bool]
+    approval_token: str
+    approval_verified: bool
+    approval_conflict: bool
     remediation_executed: bool
     remediation_status: str
     final_summary: str
@@ -287,6 +297,7 @@ def build_triage_graph(
         shared_redis,
         default_ttl_seconds=idempotency_ttl_seconds,
     )
+    approval_store = ApprovalTokenStore(shared_redis, default_ttl_seconds=checkpoint_ttl_seconds)
     tool_policy = policy or ToolPolicy()
     retry_rng = rng or random.Random()
 
@@ -439,7 +450,7 @@ def build_triage_graph(
             "policy_denials": denials,
         }
 
-    def synthesize_rca(state: AgentState) -> Dict[str, Any]:
+    def synthesize_rca(state: AgentState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         step = state.get("step_count", 0) + 1
         models_called = list(state.get("models_called") or [])
         models_called.append(RCA_MODEL)
@@ -488,10 +499,21 @@ def build_triage_graph(
             if proposed_action not in MUTATING_ACTIONS:
                 proposed_action = "none"
 
+        thread_id = ""
+        if isinstance(config, dict):
+            thread_id = str(config.get("configurable", {}).get("thread_id", ""))
+        approval_token = (
+            approval_store.issue(thread_id, ttl_seconds=checkpoint_ttl_seconds)
+            if (proposed_action in MUTATING_ACTIONS and thread_id)
+            else ""
+        )
+
         return {
             "step_count": step,
             "rca_summary": rca_summary,
             "proposed_action": proposed_action,
+            "approval_token": approval_token,
+            "approval_conflict": False,
             "models_called": models_called,
             "remediation_executed": False,
         }
@@ -517,11 +539,22 @@ def build_triage_graph(
 
     def skip_duplicate(state: AgentState) -> Dict[str, Any]:
         idemp_key = state.get("idempotency_key", "")
+        msg = f"SKIPPED_DUPLICATE: remediation already claimed for {idemp_key}"
+        emit_agent_audit_trace(
+            model="a5-idempotency",
+            user=bound_team or "no-team",
+            message=msg,
+            exception=msg,
+            audit_status="duplicate_suppressed",
+            tags=["a5-failure-mode", "duplicate-suppressed"],
+            extra={"idempotency_key": idemp_key},
+            trace_sink=trace_sink,
+        )
         return {
             "idempotency_key": idemp_key,
             "remediation_executed": False,
             "duplicate_suppressed": True,
-            "remediation_status": f"SKIPPED_DUPLICATE: remediation already claimed for {idemp_key}",
+            "remediation_status": msg,
         }
 
     def execute_remediation(state: AgentState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
@@ -572,6 +605,31 @@ def build_triage_graph(
                 "remediation_status": f"TOOL_ACCESS_DENIED: {denial['reason']}",
             }
 
+        thread_id = ""
+        if isinstance(config, dict):
+            thread_id = str(config.get("configurable", {}).get("thread_id", ""))
+
+        expected_token = state.get("approval_token", "")
+        already_verified = bool(state.get("approval_verified", False))
+        if thread_id and not already_verified and not approval_store.consume_cas(thread_id, expected_token):
+            conflict_msg = f"CONFLICT: single-use approval token already consumed or invalid for thread {thread_id}"
+            emit_agent_audit_trace(
+                model="a5-approval-cas",
+                user=team or "no-team",
+                message=conflict_msg,
+                exception=conflict_msg,
+                audit_status="approval_conflict",
+                tags=["a5-failure-mode", "approval-conflict"],
+                extra={"thread_id": thread_id},
+                trace_sink=trace_sink,
+            )
+            return {
+                "remediation_executed": False,
+                "approval_conflict": True,
+                "duplicate_suppressed": False,
+                "remediation_status": conflict_msg,
+            }
+
         alert_name = state.get("alert_name") or idemp.normalize_alert_name(state["incident_alert"])
         idemp_key = state.get("idempotency_key") or idemp.derive_key(
             team=team,
@@ -583,9 +641,6 @@ def build_triage_graph(
                 namespace=rem_args.namespace,
             ),
         )
-        thread_id = ""
-        if isinstance(config, dict):
-            thread_id = str(config.get("configurable", {}).get("thread_id", ""))
         claimed = idemp.claim(idemp_key, value=thread_id or "executed", ttl_seconds=idempotency_ttl_seconds)
         if not claimed:
             return {
@@ -683,4 +738,71 @@ def build_triage_graph(
     graph.add_edge("execute_remediation", "final_summary")
     graph.add_edge("final_summary", END)
 
-    return graph.compile(checkpointer=saver, interrupt_before=["execute_remediation"])
+    compiled = graph.compile(checkpointer=saver, interrupt_before=["execute_remediation"])
+    compiled.approval_store = approval_store  # type: ignore[attr-defined]
+    compiled._bound_team = bound_team  # type: ignore[attr-defined]
+    compiled._trace_sink = trace_sink  # type: ignore[attr-defined]
+    return compiled
+
+
+def submit_approval(
+    graph: Any,
+    *,
+    thread_id: str,
+    approval_token: str,
+    approved: bool = True,
+    trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """Resume a paused HITL thread using an atomic single-use Redis CAS approval token."""
+    approval_store: Optional[ApprovalTokenStore] = getattr(graph, "approval_store", None)
+    team = getattr(graph, "_bound_team", "") or "unknown"
+    sink = trace_sink or getattr(graph, "_trace_sink", None)
+
+    if approval_store is not None and not approval_store.consume_cas(thread_id, approval_token):
+        conflict_msg = f"CONFLICT: single-use approval token already consumed or invalid for thread {thread_id}"
+        emit_agent_audit_trace(
+            model="a5-approval-cas",
+            user=team,
+            message=conflict_msg,
+            exception=conflict_msg,
+            audit_status="approval_conflict",
+            tags=["a5-failure-mode", "approval-conflict"],
+            extra={"thread_id": thread_id},
+            trace_sink=sink,
+        )
+        return {
+            "remediation_executed": False,
+            "approval_conflict": True,
+            "duplicate_suppressed": False,
+            "remediation_status": conflict_msg,
+        }
+
+    cfg: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+    graph.update_state(cfg, {"approved": approved, "approval_verified": True})
+    return graph.invoke(None, config=cfg)
+
+
+def check_session_state_or_emit_eviction(
+    graph: Any,
+    *,
+    thread_id: str,
+    team: str = "",
+    trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Inspect thread state; emit a detection trace when TTL eviction purged the session."""
+    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+    if snapshot.values:
+        return dict(snapshot.values)
+    msg = f"SESSION_EVICTED: checkpoint state expired or missing for thread {thread_id}"
+    sink = trace_sink or getattr(graph, "_trace_sink", None)
+    emit_agent_audit_trace(
+        model="a5-state-ttl",
+        user=team or "unknown",
+        message=msg,
+        exception=msg,
+        audit_status="session_ttl_evicted",
+        tags=["a5-failure-mode", "session-ttl-evicted"],
+        extra={"thread_id": thread_id},
+        trace_sink=sink,
+    )
+    return None
