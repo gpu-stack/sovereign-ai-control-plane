@@ -14,7 +14,7 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 - **Status:** Done (see verification below)
 
 ### A0 Verification & First Architectural Finding
-- **Commit:** `7f7e589` (refers to pre-squash history; the public repository starts from a single squashed commit)
+- **Commit:** `7f7e589`
 - **Result:** Both `triage-small` (`nvidia/nemotron-3.5-lightning-30b-a3b`) and `worker-large` (`meta/llama-3.3-70b-instruct`) responded with `READY` (`finish_reason=stop`) through `http://localhost:4000/v1`.
 - **What Surprised Me #1 (Reasoning Token Budget Trap):** On initial run with `max_tokens=10`, `nemotron-3.5-lightning-30b-a3b` returned `message.content = None` because reasoning models default to `enable_thinking=True` and consumed the entire 10-token budget inside `reasoning_content`.
   - **Architectural Fix:** Injected `chat_template_kwargs: {enable_thinking: false}` at the gateway layer (`litellm_config.yaml`) for the `triage-small` alias so downstream client apps never have to manage vendor-specific reasoning flags or suffer silent `None` responses on tight token budgets.
