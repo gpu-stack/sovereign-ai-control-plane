@@ -1,6 +1,9 @@
 # Sovereign AI Control Plane
 
 [![CI](https://github.com/gpu-stack/sovereign-ai-control-plane/actions/workflows/ci.yml/badge.svg)](https://github.com/gpu-stack/sovereign-ai-control-plane/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Reference implementation on synthetic data, not a compliance certification.
 
 A governed LLM gateway and bounded-agent platform built on **LiteLLM Proxy**, **PostgreSQL**, **Redis**, **self-hosted Langfuse v2** and **LangGraph**. Applications talk to one OpenAI-compatible endpoint; the platform enforces team identity, model access, spend budgets, rate and concurrency limits, PII and prompt-injection guardrails, tenant-isolated caching, audit telemetry and human approval for agent actions. No vendor keys or policy logic live in application code.
 
@@ -16,14 +19,27 @@ Measured on an Apple M2 MacBook Air (8.0 GB RAM, macOS-15.6-arm64) running the f
 
 | Area | Result | Evidence |
 | :--- | :--- | :--- |
-| Admission control | 25-request burst against `max_parallel_requests=3`: **3 admitted (`200`), 22 shed (`429`), 0 server `5xx`** across all 3 runs; shed P50 latency `259.9–1,139.9 ms` (varies by run) | [run1](docs/results/stress_thundering_herd_run1.json), [run2](docs/results/stress_thundering_herd_run2.json), [run3](docs/results/stress_thundering_herd_run3.json) |
-| Gateway capacity | Single Python worker (`mock-echo`): at 50 concurrent, `47.5–80.7 req/s` (`P95 = 588.9–995.2 ms`); at 150 concurrent, `44.6–58.1 req/s` (`P95 = 2,342.2–2,754.7 ms`); 100% `200 OK`, figures vary by run | [run1](docs/results/stress_thundering_herd_run1.json), [run2](docs/results/stress_thundering_herd_run2.json), [run3](docs/results/stress_thundering_herd_run3.json) |
+| Admission control | 25-request burst against `max_parallel_requests=3` (`mock-echo`): **3 admitted (`200`), 22 shed (`429`), 0 server `5xx`** across all 3 runs; shed P50 latency `259.9–1,139.9 ms` (varies by run) | [run1](docs/results/stress_thundering_herd_run1.json), [run2](docs/results/stress_thundering_herd_run2.json), [run3](docs/results/stress_thundering_herd_run3.json) |
+| Gateway burst throughput (mock model) | Single Python worker (`mock-echo`): at 50 concurrent, `47.5–80.7 req/s` (`P95 = 588.9–995.2 ms`); at 150 concurrent, `44.6–58.1 req/s` (`P95 = 2,342.2–2,754.7 ms`); 100% `200 OK`, figures vary by run | [run1](docs/results/stress_thundering_herd_run1.json), [run2](docs/results/stress_thundering_herd_run2.json), [run3](docs/results/stress_thundering_herd_run3.json) |
 | Guardrails | **9/9** injection, PII and secret payloads blocked; **0/5** false positives on operational logs (including 12-digit trace IDs) | [evals/test_a2_guardrails.py](evals/test_a2_guardrails.py) |
-| Caching | Repeat-request speedup of about **14x-28x**; a spoofed `user` field cannot read another tenant's cache | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
+| Caching | Repeat-request speedup of **about 11x-28x across four recorded runs**; a spoofed `user` field cannot read another tenant's cache | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py), [BUILD_LOG](docs/BUILD_LOG.md), [e2e JSON](docs/results/e2e_verification_2026-12-18.json) |
 | Routing | About **41-42% lower cost proxy** routing routine alerts to `triage-small` and complex RCAs to `worker-large` (12 prompts; quality not yet scored) | [evals/test_a3_cache_and_routing.py](evals/test_a3_cache_and_routing.py) |
 | Agent safety | Loop ceiling of 5 steps, single-use Redis CAS approval tokens and a human approval gate before any mutating action | [evals/test_a4_triage_agent.py](evals/test_a4_triage_agent.py), [evals/test_a5_failure_modes.py](evals/test_a5_failure_modes.py) |
 | Failure modes | **8 of 8** scenarios verified with mitigations and Langfuse/metric detection signals | [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md) |
 | Offline test suite | **31 offline tests** (21 unit/agent via `make test-unit` + 10 offline failure-mode tests) run with no Docker and no LLM calls in under 2 seconds | `make test-unit`, `pytest -m "not live" evals/test_a5_failure_modes.py` |
+
+---
+
+## Evidence
+
+![Langfuse Guardrail Redaction](docs/images/03-langfuse-guardrail-pii-redaction.png)
+*Pre-call guardrail blocking `AWS_OR_API_SECRET` while redacting PAN and API keys (`[REDACTED:INDIA_PAN]`, `[REDACTED:AWS_OR_API_SECRET]`) before Langfuse ingestion.*
+
+![LiteLLM Virtual Keys](docs/images/02-litellm-virtual-keys-budgets.png)
+*LiteLLM Virtual Keys enforcing masked credentials (`sk-...`), spend tracking, and the hard `$0` budget cutoff on `team-budget-capped`.*
+
+![Langfuse A4 Triage Agent](docs/images/06-langfuse-a4-triage-agent.jpg)
+*Langfuse `a4-triage-agent` trace capturing structured P1 JSON classification and probe planning on `triage-small`.*
 
 ---
 
@@ -97,7 +113,7 @@ cp .env.example .env        # fill in NVIDIA_API_KEY and the secrets listed insi
 make setup                  # creates .venv and installs requirements.txt
 make up                     # starts Postgres, Redis, Langfuse, LiteLLM (waits for health)
 make smoke                  # checks both model tiers answer through the gateway
-make governance             # provisions the three team virtual keys (idempotent)
+make governance             # provisions the team virtual keys (idempotent)
 ```
 
 Local UIs, bound to `127.0.0.1` only: LiteLLM `:4000`, Langfuse `:3000`, pgAdmin `:5050`, RedisInsight `:5540`.
@@ -135,7 +151,7 @@ See [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md) for the full **8 of 8** failu
 
 ## Project status and roadmap
 
-This repository implements Storyline A of a two-part project plan. Storyline B adds measured GPU benchmarks and an on-prem backend, then both are integrated into one platform.
+The project pairs **Storyline A** (this repo: gateway governance, guardrails, observability, bounded triage agent and failure modes) with **Storyline B** (planned `bench/`: on-prem sovereign GPU vLLM benchmarks integrated for hybrid routing).
 
 | ID | Workstream | Status |
 | :--- | :--- | :--- |
@@ -174,7 +190,7 @@ Note: [docs/BUILD_LOG.md](docs/BUILD_LOG.md) labels the Langfuse observability w
 - **Cost figures are a proxy.** Prices in `model_info` are assumed reference values; the free hosted tier has no per-token billing.
 - **Cache is exact-match.** Semantic caching is not implemented.
 - **Agent state uses plain Redis hashes with TTL.** `PlainRedisSaver` persists checkpoints on `redis:7-alpine` with a 3600s default TTL (`TTLMemoryRedis` is allowed only via `use_in_memory_redis=True` for tests); it supports exact `thread_id` resume rather than RediSearch cross-thread queries (see [ADR-002](docs/adr/002-agent-state.md)).
-- **Single-machine performance.** Throughput numbers come from a laptop and one worker; they show where the knee is, not production capacity.
+- **Single-machine performance.** Burst figures on a laptop; not production capacity.
 - **Hosted endpoints are for prototyping.** Free-tier limits and terms can change; load tests use the gateway's own admission control rather than sustained upstream traffic.
 
 ---
@@ -183,6 +199,7 @@ Note: [docs/BUILD_LOG.md](docs/BUILD_LOG.md) labels the Langfuse observability w
 
 ```text
 sovereign-ai-control-plane/
+├── LICENSE                           # MIT License
 ├── Makefile                          # setup, up, smoke, governance, test-unit, test-live, test-failure-modes, stress, lint
 ├── docker-compose.yml                # Postgres, Redis, Langfuse v2, LiteLLM, pgAdmin, RedisInsight (image digests pinned)
 ├── .env.example                      # required secrets template

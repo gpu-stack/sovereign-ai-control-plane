@@ -67,7 +67,7 @@ Empirical build log documenting architecture decisions, failure-mode tests, and 
 - **Verification:** `pytest -v -s evals/test_a3_cache_and_routing.py` -> **PASSED**.
   - **Redis Response Caching (`namespace: sovereign_gateway_cache`, `ttl: 300s`):** Cold Miss `827.3ms` -> Warm Hit `29.3ms` (**28.2x speedup**).
   - **Tenant Cache Isolation (`user`-scoped key separation):** Identical prompt sent under `team-sandbox-tight` bypassed `team-sre-prod` cache (`566.2ms` upstream call), preventing cross-tenant response leakage.
-  - **Smart Tiered Routing (8 routine triage -> `triage-small` vs. 4 multi-signal RCA -> `worker-large`):** Reduced cost proxy from `0.7136` to `0.4211` units (**41.0% savings**, exceeding >=30% target) while cutting mean latency from `5,738.4ms` to `44.0ms`.
+  - **Smart Tiered Routing (8 routine triage -> `triage-small` vs. 4 multi-signal RCA -> `worker-large`):** Reduced cost proxy from `0.7136` to `0.4211` units (**41.0% savings**, exceeding >=30% target). *(Footnote: latency comparison omitted here because warm Redis cache hits invalidated the timing on that run; see uncached routing comparisons below.)*
 - **What Surprised Me #4 (LiteLLM Cache Response Headers):** LiteLLM emits `x-litellm-cache-key` on cache hits rather than `x-litellm-cache-hit`, and relies on explicit `user` tenant scoping to prevent shared-namespace cache bleed across virtual keys.
 
 ---
